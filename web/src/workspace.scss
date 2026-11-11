@@ -143,3 +143,14 @@ body { color: #20242c; background: var(--default-bg-color); font-family: Inter, 
 }
 .monthly-export-hint p { margin: 0; }
 .monthly-export-hint code { background: #eef1f6; padding: 1px 5px; border-radius: 3px; }
+
+/* ── 申诉弹窗：校督照片校验提示 ── */
+.appeal-photo-hint {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: #fdf6ec;
+  color: #e6a23c;
+  font-size: 13px;
+  line-height: 1.6;
+}

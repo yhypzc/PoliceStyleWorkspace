@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -31,8 +33,11 @@ var schoolAppealTemplate []byte
 
 // appealRecord is per-template data stored in JSON under "templates"
 type appealRecord struct {
-	TextContent  string   `json:"text_content"`
+	TextContent string `json:"text_content"`
+	// DdPhotos 是「扣分照片」；ScreenPhotos 是「扣分项目截图」。
+	// 校督模板里这两类照片都插到同一个位置 <photo1>。
 	DdPhotos     []string `json:"dd_photos,omitempty"`
+	ScreenPhotos []string `json:"screen_photos,omitempty"`
 	AppealPhotos []string `json:"appeal_photos,omitempty"`
 }
 
@@ -62,6 +67,12 @@ type appealZipFile struct {
 	Name string
 	Data []byte
 }
+
+// appealValidationError marks a failure caused by incomplete/incorrect record
+// data (HTTP 400) as opposed to an internal error (HTTP 500).
+type appealValidationError string
+
+func (e appealValidationError) Error() string { return string(e) }
 
 // appealStoreFile is the JSON file format: { "grade": "...", "class": "...", "templates": {...} }
 type appealStoreFile struct {
@@ -142,6 +153,7 @@ func mergeAppealRecords(a, b appealRecord) appealRecord {
 		out.TextContent = b.TextContent
 	}
 	out.DdPhotos = mergePhotoNames(out.DdPhotos, b.DdPhotos)
+	out.ScreenPhotos = mergePhotoNames(out.ScreenPhotos, b.ScreenPhotos)
 	out.AppealPhotos = mergePhotoNames(out.AppealPhotos, b.AppealPhotos)
 	return out
 }
@@ -187,6 +199,11 @@ func (s *appealStore) getRecord(key string) (appealRecord, bool) {
 
 func recordContainsPhoto(record appealRecord, filename string) bool {
 	for _, f := range record.DdPhotos {
+		if f == filename {
+			return true
+		}
+	}
+	for _, f := range record.ScreenPhotos {
 		if f == filename {
 			return true
 		}
@@ -249,7 +266,8 @@ func (s *appealStore) setGrade(g string) { s.mu.Lock(); defer s.mu.Unlock(); s.g
 func (s *appealStore) setClass(c string) { s.mu.Lock(); defer s.mu.Unlock(); s.class = c }
 
 func appealRecordHasData(record appealRecord) bool {
-	return strings.TrimSpace(record.TextContent) != "" || len(record.DdPhotos) > 0 || len(record.AppealPhotos) > 0
+	return strings.TrimSpace(record.TextContent) != "" || len(record.DdPhotos) > 0 ||
+		len(record.ScreenPhotos) > 0 || len(record.AppealPhotos) > 0
 }
 
 // appealTemplateSaved reports whether the weekly list should mark a record as
@@ -436,6 +454,7 @@ type appealConfig struct {
 	Class        string   `json:"class"`
 	TextContent  string   `json:"text_content"`
 	DdPhotos     []string `json:"dd_photos,omitempty"`
+	ScreenPhotos []string `json:"screen_photos,omitempty"`
 	AppealPhotos []string `json:"appeal_photos,omitempty"`
 }
 
@@ -446,10 +465,13 @@ func (a *App) GetAppealConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "记录标识无效")
 		return
 	}
+	// SaveAppealConfig 只写文字/大队/区队；照片由上传、删除接口各自维护，
+	// 所以这里把三类照片都原样回给前端，弹窗才能显示已上传的缩略图。
 	r2, _ := store.getRecord(appealRecordIDFromKey(key))
 	cfg := appealConfig{
 		Grade: store.getGrade(), Class: store.getClass(),
-		TextContent: r2.TextContent, DdPhotos: r2.DdPhotos, AppealPhotos: r2.AppealPhotos,
+		TextContent: r2.TextContent, DdPhotos: r2.DdPhotos,
+		ScreenPhotos: r2.ScreenPhotos, AppealPhotos: r2.AppealPhotos,
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": cfg})
 }
@@ -519,26 +541,22 @@ func (a *App) UploadAppealPhoto(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "文件上传解析失败")
 		return
 	}
-	file, header, err := r.FormFile("photo")
+	file, _, err := r.FormFile("photo")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "未找到上传文件")
 		return
 	}
 	defer file.Close()
 
-	ext := strings.ToLower(filepath.Ext(header.Filename))
-	allowed := map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".webp": true}
-	if !allowed[ext] {
-		writeError(w, http.StatusBadRequest, "不支持的文件格式")
-		return
-	}
-
 	data, err := io.ReadAll(file)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "读取文件失败")
 		return
 	}
-	if err := validateAppealImage(data, ext); err != nil {
+	// 真实格式以文件头为准，扩展名只当提示：聊天工具（企业微信／QQ）导出的图片
+	// 经常被命名成 .png 实际是 JPEG，按扩展名严格比对会把正常图片挡掉。
+	ext, err := detectAppealImageExt(data)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -582,9 +600,12 @@ func (a *App) UploadAppealPhoto(w http.ResponseWriter, r *http.Request) {
 	store := a.appealStore()
 	recordID := appealRecordIDFromKey(key)
 	if err := store.updateRecord(recordID, func(r *appealRecord) bool {
-		if photoType == "dd" {
+		switch photoType {
+		case "screen":
+			r.ScreenPhotos = append(r.ScreenPhotos, name)
+		case "dd":
 			r.DdPhotos = append(r.DdPhotos, name)
-		} else {
+		default:
 			r.AppealPhotos = append(r.AppealPhotos, name)
 		}
 		return true
@@ -646,6 +667,7 @@ func (a *App) DeleteAppealPhoto(w http.ResponseWriter, r *http.Request) {
 	var removedEmpty bool
 	if err := store.updateRecord(recordID, func(r *appealRecord) bool {
 		r.DdPhotos = removePhotoName(r.DdPhotos, filename)
+		r.ScreenPhotos = removePhotoName(r.ScreenPhotos, filename)
 		r.AppealPhotos = removePhotoName(r.AppealPhotos, filename)
 		removedEmpty = !appealRecordHasData(*r)
 		return !removedEmpty
@@ -727,11 +749,14 @@ func (a *App) BatchExportAppealZip(w http.ResponseWriter, r *http.Request) {
 	store := a.appealStore()
 	var items []*appealZipItem
 	createdAny := false
+	// 批量导出不再因为单条记录失败而整批中止：失败的那几条跳过，其余照常打包，
+	// 失败明细写进压缩包里的「导出失败记录.txt」，并在响应头里给出条数。
+	var skipped []string
 	for _, id := range append(append([]string{}, req.Single...), req.Multi...) {
 		item, created, err := a.buildAppealZipItem(id, store, true)
 		if err != nil {
-			writeAppealBuildError(w, err)
-			return
+			skipped = append(skipped, fmt.Sprintf("%s\t%s", id, err.Error()))
+			continue
 		}
 		if created {
 			createdAny = true
@@ -743,6 +768,14 @@ func (a *App) BatchExportAppealZip(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "保存默认申诉模板失败: "+err.Error())
 			return
 		}
+	}
+	if len(items) == 0 {
+		detail := strings.Join(skipped, "\n")
+		if detail == "" {
+			detail = "没有可导出的记录"
+		}
+		writeError(w, http.StatusBadRequest, "所选记录全部未能导出：\n"+detail)
+		return
 	}
 
 	var zipBuf bytes.Buffer
@@ -765,10 +798,16 @@ func (a *App) BatchExportAppealZip(w http.ResponseWriter, r *http.Request) {
 			fw.Write(evidence.Data)
 		}
 	}
+	if len(skipped) > 0 {
+		report, _ := zw.Create("导出失败记录.txt")
+		report.Write([]byte("以下记录未能导出（未包含在本次压缩包中）：\n\n" +
+			strings.Join(skipped, "\n") + "\n"))
+	}
 	zw.Close()
 
 	zipName := "申诉汇总.zip"
 	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("X-Appeal-Skipped", strconv.Itoa(len(skipped)))
 	w.Header().Set("Content-Disposition", "attachment; filename=appeal_summary.zip; filename*=UTF-8''"+url.PathEscape(zipName))
 	w.Write(zipBuf.Bytes())
 }
@@ -825,14 +864,18 @@ func (a *App) buildAppealZipItem(recordID string, store *appealStore, createMiss
 	}
 
 	template := squadAppealTemplate
+	screenImages := a.loadAppealImages(recordID, r2.ScreenPhotos)
+	ddImages := a.loadAppealImages(recordID, r2.DdPhotos)
+	appealImages := a.loadAppealImages(recordID, r2.AppealPhotos)
+	// 「扣分项目截图」与「扣分照片」在校督模板里插到同一个位置 <photo1>，先截图后照片。
+	photoImages := append(append([]appealImage{}, screenImages...), ddImages...)
 	if isSchool {
+		// 校督申诉必须同时具备「扣分项目截图」与「扣分照片」，缺一不允许导出。
+		if reason := schoolPhotoMissingReason(screenImages, ddImages); reason != "" {
+			return nil, created, appealValidationError(reason)
+		}
 		template = schoolAppealTemplate
 	}
-	// 两类照片一一对应模板里的两个插入点：dd_photos 是“扣分项目截图+扣分照片”，
-	// appeal_photos 是“证据照片”。校督旧数据一直存在 appeal_photos 里，因此会
-	// 自动落到 <photo2>（证据照片）位置，无需改 JSON。
-	photoImages := a.loadAppealImages(recordID, r2.DdPhotos)
-	appealImages := a.loadAppealImages(recordID, r2.AppealPhotos)
 	// 申请日期取扣分记录本身的日期（只取日期部分）
 	recordDateOnly := recordDate
 	if len(recordDateOnly) > 10 {
@@ -858,11 +901,31 @@ func (a *App) buildAppealZipItem(recordID string, store *appealStore, createMiss
 }
 
 func writeAppealBuildError(w http.ResponseWriter, err error) {
+	var invalid appealValidationError
+	if errors.As(err, &invalid) {
+		writeError(w, http.StatusBadRequest, invalid.Error())
+		return
+	}
 	if err == sql.ErrNoRows {
 		writeError(w, http.StatusNotFound, "申诉记录不存在")
 		return
 	}
 	writeError(w, http.StatusInternalServerError, err.Error())
+}
+
+// schoolPhotoMissingReason 返回校督申诉缺照片的原因；两类都齐时返回空串。
+func schoolPhotoMissingReason(screenImages, ddImages []appealImage) string {
+	var missing []string
+	if len(screenImages) == 0 {
+		missing = append(missing, "扣分项目截图")
+	}
+	if len(ddImages) == 0 {
+		missing = append(missing, "扣分照片")
+	}
+	if len(missing) == 0 {
+		return ""
+	}
+	return "校督申诉导出需要同时上传「扣分项目截图」和「扣分照片」，缺少：" + strings.Join(missing, "、")
 }
 
 func appealEvidenceFiles(images []appealImage) []appealZipFile {
@@ -1047,8 +1110,7 @@ func (a *App) loadAppealImages(key string, names []string) []appealImage {
 		if err != nil {
 			continue
 		}
-		ext := strings.ToLower(filepath.Ext(name))
-		if validateAppealImage(data, ext) != nil {
+		if _, err := detectAppealImageExt(data); err != nil {
 			continue
 		}
 		images = append(images, appealImage{
@@ -1118,26 +1180,19 @@ func (a *App) appealRecordInfo(id string) (date, content, names, studentIDs, rec
 	return date, content, strings.Join(nameParts, ","), strings.Join(idParts, ","), recordLabel, false, nil
 }
 
-func validateAppealImage(data []byte, ext string) error {
+// detectAppealImageExt 按文件头判断真实图片格式，返回与之匹配的扩展名。
+// 只认 JPG / PNG / WEBP；扩展名不参与校验，存储时统一用这里判出来的那个。
+func detectAppealImageExt(data []byte) (string, error) {
 	if len(data) >= 12 && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P' {
-		if ext != ".webp" {
-			return fmt.Errorf("扩展名不匹配")
-		}
-		return nil
+		return ".webp", nil
 	}
 	if len(data) >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
-		if ext != ".jpg" && ext != ".jpeg" {
-			return fmt.Errorf("扩展名不匹配")
-		}
-		return nil
+		return ".jpg", nil
 	}
 	if len(data) >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' {
-		if ext != ".png" {
-			return fmt.Errorf("扩展名不匹配")
-		}
-		return nil
+		return ".png", nil
 	}
-	return fmt.Errorf("无法识别的图片格式")
+	return "", fmt.Errorf("无法识别的图片格式，仅支持 JPG / PNG / WEBP")
 }
 
 type wordAppealConfig struct {
@@ -1148,6 +1203,9 @@ type wordAppealConfig struct {
 	AppealPhotoPaths  []string          `json:"appeal_photo_paths"`
 	PhotoMarker       string            `json:"photo_marker"`
 	AppealPhotoMarker string            `json:"appeal_photo_marker"`
+	// FitOnePage 为 true 时，插入照片后若文档超过一页，就等比缩小所有已插入的
+	// 图片直到复议表回到一页内（校督模板用）。
+	FitOnePage bool `json:"fit_one_page"`
 }
 
 func fillAppealDoc(template []byte, grade, class, names, studentIDs, date, recordDate, content, textContent string, isSchool bool, photoImages, appealImages []appealImage) ([]byte, error) {
@@ -1166,7 +1224,8 @@ func fillAppealDoc(template []byte, grade, class, names, studentIDs, date, recor
 	if isSchool {
 		photoMarker, appealPhotoMarker = "<photo1>", "<photo2>"
 	}
-	return renderAppealDocWithWord(template, values, appealImagePaths(photoImages), appealImagePaths(appealImages), photoMarker, appealPhotoMarker)
+	// 只有校督模板要求整张复议表压在一页内。
+	return renderAppealDocWithWord(template, values, appealImagePaths(photoImages), appealImagePaths(appealImages), photoMarker, appealPhotoMarker, isSchool)
 }
 
 func appealImagePaths(images []appealImage) []string {
@@ -1179,7 +1238,7 @@ func appealImagePaths(images []appealImage) []string {
 	return paths
 }
 
-func renderAppealDocWithWord(template []byte, values map[string]string, photoPaths, appealPhotoPaths []string, photoMarker, appealPhotoMarker string) ([]byte, error) {
+func renderAppealDocWithWord(template []byte, values map[string]string, photoPaths, appealPhotoPaths []string, photoMarker, appealPhotoMarker string, fitOnePage bool) ([]byte, error) {
 	tempDir, err := os.MkdirTemp("", "appeal_doc_*")
 	if err != nil {
 		return nil, err
@@ -1201,6 +1260,7 @@ func renderAppealDocWithWord(template []byte, values map[string]string, photoPat
 		AppealPhotoPaths:  appealPhotoPaths,
 		PhotoMarker:       photoMarker,
 		AppealPhotoMarker: appealPhotoMarker,
+		FitOnePage:        fitOnePage,
 	}
 	configData, err := json.Marshal(config)
 	if err != nil {
@@ -1326,14 +1386,59 @@ try {
       $insert.SetRange($shape.Range.End, $shape.Range.End)
       $insert.InsertParagraphAfter()
       $insert.SetRange($insert.End, $insert.End)
+      # Remember the post-cap size so Fit-OnePage can scale from a fixed basis.
+      $script:inserted += ,@{ Shape = $shape; Width = $shape.Width; Height = $shape.Height }
     }
   }
+
+  function Set-PhotoScale($scale) {
+    foreach ($item in $script:inserted) {
+      $item.Shape.Width = $item.Width * $scale
+      $item.Shape.Height = $item.Height * $scale
+    }
+  }
+
+  function Get-DocPages($doc) {
+    $doc.Repaginate()
+    return [int]$doc.ComputeStatistics(2)
+  }
+
+  # Shrink every inserted photo uniformly until the whole form fits on one page,
+  # using a binary search so the photos stay as large as possible. The 90% width
+  # cap alone does not bound the height: two photo rows can easily spill onto a
+  # second page, so pagination is the only reliable measurement.
+  function Fit-OnePage($doc) {
+    if ($script:inserted.Count -eq 0) {
+      return
+    }
+    if ((Get-DocPages $doc) -le 1) {
+      return
+    }
+    $low = 0.02
+    $high = 1.0
+    for ($i = 0; $i -lt 12; $i++) {
+      $mid = ($low + $high) / 2
+      Set-PhotoScale $mid
+      if ((Get-DocPages $doc) -le 1) {
+        $low = $mid
+      } else {
+        $high = $mid
+      }
+    }
+    Set-PhotoScale $low
+    $doc.Repaginate()
+  }
+
+  $script:inserted = @()
 
   foreach ($prop in $cfg.values.PSObject.Properties) {
     Replace-DocText $doc $prop.Name ([string]$prop.Value)
   }
   Insert-DocImages $doc $cfg.photo_marker $cfg.photo_paths
   Insert-DocImages $doc $cfg.appeal_photo_marker $cfg.appeal_photo_paths
+  if ($cfg.fit_one_page) {
+    Fit-OnePage $doc
+  }
 
   $doc.SaveAs2($cfg.output_path, 0)
   $doc.Close($false)

@@ -757,6 +757,7 @@ const appealGrade = ref('')
 const appealClass = ref('')
 const appealText = ref('')
 const appealDdPhotos = ref<string[]>([])
+const appealScreenPhotos = ref<string[]>([])
 const appealAppealPhotos = ref<string[]>([])
 // Appeal data is keyed by the record ID alone on the server (evidence folders
 // and the JSON store use the same ID), so the key stays stable even when the
@@ -864,7 +865,12 @@ async function batchExportWeekAppeals() {
     link.download = '申诉汇总.zip'
     link.click()
     URL.revokeObjectURL(objectURL)
-    ElMessage.success('批量导出已完成')
+    const skipped = Number(response.headers.get('X-Appeal-Skipped') || 0)
+    if (skipped > 0) {
+      ElMessage.warning(`批量导出完成，但有 ${skipped} 条未导出（原因见压缩包内「导出失败记录.txt」）`)
+    } else {
+      ElMessage.success('批量导出已完成')
+    }
   } catch (error: any) {
     ElMessage.error(error.message || '批量导出失败')
   } finally {
@@ -888,12 +894,14 @@ async function openAppeal(row: any, type: string) {
       appealClass.value = res.config.class || ''
       appealText.value = res.config.text_content || ''
       appealDdPhotos.value = res.config.dd_photos || []
+      appealScreenPhotos.value = res.config.screen_photos || []
       appealAppealPhotos.value = res.config.appeal_photos || []
     } else {
       appealGrade.value = ''
       appealClass.value = ''
       appealText.value = ''
       appealDdPhotos.value = []
+      appealScreenPhotos.value = []
       appealAppealPhotos.value = []
     }
   } catch { appealGrade.value = ''; appealClass.value = ''; appealText.value = '' }
@@ -906,12 +914,24 @@ async function saveAppealConfig() {
   try {
     await api('/api/appeal/config', { method: 'POST', body: JSON.stringify({
       key: appealKey.value, grade: appealGrade.value, class: appealClass.value,
-      text_content: appealText.value, dd_photos: appealDdPhotos.value, appeal_photos: appealAppealPhotos.value
+      text_content: appealText.value, dd_photos: appealDdPhotos.value,
+      screen_photos: appealScreenPhotos.value, appeal_photos: appealAppealPhotos.value
     })})
     ElMessage.success('已保存')
   } catch (e: any) { ElMessage.error(e.message) }
   finally { appealSaving.value = false }
 }
+// 校督申诉必须同时具备「扣分项目截图」和「扣分照片」才允许导出（后端同样校验）
+const appealSchoolPhotoReady = computed(() =>
+  !appealIsSchool.value || (appealScreenPhotos.value.length > 0 && appealDdPhotos.value.length > 0)
+)
+const appealSchoolPhotoHint = computed(() => {
+  if (!appealIsSchool.value || appealSchoolPhotoReady.value) return ''
+  const missing: string[] = []
+  if (appealScreenPhotos.value.length === 0) missing.push('扣分项目截图')
+  if (appealDdPhotos.value.length === 0) missing.push('扣分照片')
+  return `校督申诉导出前请补齐：${missing.join('、')}`
+})
 function appealPhotoUrl(filename: string) {
   return `/api/appeal/photo?key=${encodeURIComponent(appealKey.value)}&filename=${encodeURIComponent(filename)}`
 }
@@ -925,7 +945,8 @@ async function uploadAppealPhoto(type: string) {
       const data = await res.json()
       if (!data.ok) { ElMessage.error(data.error); return }
       ElMessage.success('上传成功')
-      if (type === 'dd') appealDdPhotos.value = [...appealDdPhotos.value, data.filename]
+      if (type === 'screen') appealScreenPhotos.value = [...appealScreenPhotos.value, data.filename]
+      else if (type === 'dd') appealDdPhotos.value = [...appealDdPhotos.value, data.filename]
       else appealAppealPhotos.value = [...appealAppealPhotos.value, data.filename]
     } catch (e: any) { ElMessage.error('上传失败') }
   }
@@ -934,7 +955,8 @@ async function uploadAppealPhoto(type: string) {
 async function deleteAppealPhoto(filename: string, type: string) {
   try {
     await api('/api/appeal/delete-photo', { method: 'POST', headers: csrfHeaders(), body: JSON.stringify({ key: appealKey.value, filename }) })
-    if (type === 'dd') appealDdPhotos.value = appealDdPhotos.value.filter(f => f !== filename)
+    if (type === 'screen') appealScreenPhotos.value = appealScreenPhotos.value.filter(f => f !== filename)
+    else if (type === 'dd') appealDdPhotos.value = appealDdPhotos.value.filter(f => f !== filename)
     else appealAppealPhotos.value = appealAppealPhotos.value.filter(f => f !== filename)
     ElMessage.success('已删除')
   } catch (e: any) { ElMessage.error(e.message) }
@@ -946,7 +968,12 @@ async function exportAppealZip() {
     await saveAppealConfig()
     const params = new URLSearchParams({ id: appealRecord.value.id })
     const response = await fetch('/api/appeal/export-zip?' + params.toString(), { credentials: 'same-origin' })
-    if (!response.ok) throw new Error('导出失败')
+    if (!response.ok) {
+      const text = await response.text()
+      let message = text
+      try { message = JSON.parse(text).error || text } catch {}
+      throw new Error(message || '导出失败')
+    }
     const blob = await response.blob()
     const cd = response.headers.get('content-disposition') || ''
     const name = cd.match(/filename\*=UTF-8''([^;]+)/)?.[1]
@@ -1562,11 +1589,20 @@ async function deleteMultiSubrecord(subrecord: MultiSubrecord) {
               <ElFormItem label="大队"><ElInput v-model="appealGrade" placeholder="大队" /></ElFormItem>
               <ElFormItem label="区队"><ElInput v-model="appealClass" placeholder="区队" /></ElFormItem>
               <ElFormItem label="学生复议情况说明"><ElInput v-model="appealText" type="textarea" :rows="3" placeholder="请填写复议情况说明" /></ElFormItem>
-              <!-- 大队督察与校督使用同一套上传方式（两个上传入口）：
-                   校督第一个入口是「扣分项目截图和扣分照片」→ <photo1>，
-                   第二个入口是「证据照片」→ <photo2>；
-                   大队督察对应 <photo>（大督扣分照片）与 <photo_appeal>（申诉照片）。 -->
-              <ElFormItem :label="appealIsSchool ? '扣分项目截图和扣分照片' : '大督扣分照片'">
+              <!-- 校督模板三个上传入口：扣分项目截图 / 扣分照片 / 证据照片。
+                   前两个在校督模板里插到同一个位置 <photo1>，证据照片插 <photo2>；
+                   大队督察保持两个入口：大督扣分照片 → <photo>、申诉照片 → <photo_appeal>。 -->
+              <ElFormItem v-if="appealIsSchool" label="扣分项目截图">
+                <div class="appeal-photo-grid">
+                  <div v-for="(p,i) in appealScreenPhotos" :key="p" class="appeal-photo-card">
+                    <ElImage :src="appealPhotoUrl(p)" fit="cover" :preview-src-list="appealScreenPhotos.map(appealPhotoUrl)" :initial-index="i" preview-teleported class="appeal-photo-thumb" />
+                    <div class="appeal-photo-name" :title="p">{{ p }}</div>
+                    <ElButton text type="danger" size="small" class="appeal-photo-del" @click="deleteAppealPhoto(p, 'screen')">×</ElButton>
+                  </div>
+                </div>
+                <ElButton size="small" @click="uploadAppealPhoto('screen')">上传截图</ElButton>
+              </ElFormItem>
+              <ElFormItem :label="appealIsSchool ? '扣分照片' : '大督扣分照片'">
                 <div class="appeal-photo-grid">
                   <div v-for="(p,i) in appealDdPhotos" :key="p" class="appeal-photo-card">
                     <ElImage :src="appealPhotoUrl(p)" fit="cover" :preview-src-list="appealDdPhotos.map(appealPhotoUrl)" :initial-index="i" preview-teleported class="appeal-photo-thumb" />
@@ -1587,10 +1623,11 @@ async function deleteMultiSubrecord(subrecord: MultiSubrecord) {
                 <ElButton size="small" @click="uploadAppealPhoto('appeal')">上传照片</ElButton>
               </ElFormItem>
             </ElForm>
+            <div v-if="appealSchoolPhotoHint" class="appeal-photo-hint">{{ appealSchoolPhotoHint }}</div>
             <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:16px">
               <ElButton @click="appealDialogVisible = false">取消</ElButton>
               <ElButton type="primary" :loading="appealSaving" @click="saveAppealConfig()">保存</ElButton>
-              <ElButton type="success" :loading="appealExporting" :disabled="appealExporting" @click="exportAppealZip()">{{ appealExporting ? '请稍候...' : '导出' }}</ElButton>
+              <ElButton type="success" :loading="appealExporting" :disabled="appealExporting || !appealSchoolPhotoReady" @click="exportAppealZip()">{{ appealExporting ? '请稍候...' : '导出' }}</ElButton>
             </div>
           </div>
         </ElDialog>

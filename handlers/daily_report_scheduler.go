@@ -107,6 +107,17 @@ func (a *App) runDailyReport(today string, requireEnabled bool) error {
 		return err
 	}
 	status, content, responseRaw, atMobiles := a.fetchDailyReport(config, today)
+	// 内网/VPN 不可用时降级：照样发一条带 ERROR 行的播报，包干区提醒不中断。
+	// content 此时是错误详情，仅用于日志；发出去的是本地信息拼的占位文案。
+	sendStatus, sendContent, sendAt := status, content, atMobiles
+	if status != "成功" && dailyReportNetworkFailure(status) {
+		if message, at, err := a.formatDailyReportPlaceholder(today); err == nil {
+			sendStatus, sendContent, sendAt = "成功", message, at
+			log.Printf("[每日播报] 内网不可用（%s: %s），已改为发送降级播报", status, content)
+		} else {
+			log.Printf("[每日播报] 降级播报生成失败: %v", err)
+		}
+	}
 	var failures []string
 	sent := 0
 	opTime := time.Now().Format("2006-01-02 15:04:05")
@@ -117,10 +128,18 @@ func (a *App) runDailyReport(today string, requireEnabled bool) error {
 		sent++
 		robotStatus := status
 		robotContent := content
-		if robotStatus == "成功" {
-			if err := postDingTalk(robot, content, atMobiles); err != nil {
+		delivered := false
+		if sendStatus == "成功" {
+			if err := postDingTalk(robot, sendContent, sendAt); err != nil {
 				robotStatus = "钉钉发送失败"
 				robotContent = err.Error()
+			} else {
+				delivered = true
+				if status != "成功" {
+					// 抓取失败、降级播报已送达：日志里保留真实错误状态
+					robotStatus = status + "（已降级发送）"
+					robotContent = sendContent
+				}
 			}
 		}
 		if err := models.SaveDailyReportLog(a.DB, models.DailyReportLog{
@@ -132,7 +151,7 @@ func (a *App) runDailyReport(today string, requireEnabled bool) error {
 		}); err != nil {
 			failures = append(failures, robot.Name+": 日志写入失败: "+err.Error())
 		}
-		if robotStatus != "成功" {
+		if !delivered {
 			failures = append(failures, robot.Name+": "+robotStatus+": "+robotContent)
 		}
 	}
@@ -143,11 +162,8 @@ func (a *App) runDailyReport(today string, requireEnabled bool) error {
 	// 每日播报日志入库之后：若配置开启自动入库，把本批抓取记录导入常规扣分表
 	a.autoImportDailyReportRecords(config, responseRaw)
 
-	if len(failures) > 0 {
-		return fmt.Errorf("daily report failures: %s", strings.Join(failures, "; "))
-	}
-
-	// 每周五发送周汇总
+	// 每周五发送周汇总。周汇总只读本地库，和本次抓取成功与否无关，
+	// 所以放在 failures 判断之前，内网挂了也不影响周报。
 	reportDate, _ := parseReportDate(today)
 	if reportDate.Weekday() == time.Friday {
 		weeklyContent, err := a.formatWeeklySummaryMarkdown(today)
@@ -165,6 +181,10 @@ func (a *App) runDailyReport(today string, requireEnabled bool) error {
 				}
 			}
 		}
+	}
+
+	if len(failures) > 0 {
+		return fmt.Errorf("daily report failures: %s", strings.Join(failures, "; "))
 	}
 
 	return nil
@@ -838,26 +858,7 @@ func (a *App) formatDailyReportMessage(today string, deductions, waiting []map[s
 		return "", nil, err
 	}
 	var builder strings.Builder
-	builder.WriteString("## 警务化扣分通知\n\n")
-	builder.WriteString("**日期：")
-	builder.WriteString(reportDate.Format("2006-01-02"))
-	builder.WriteString("**\n\n")
-	if info != nil {
-		builder.WriteString("**周次：")
-		builder.WriteString(info.SemesterName)
-		builder.WriteString("第")
-		builder.WriteString(strconv.Itoa(info.WeekIndex + 1))
-		builder.WriteString("周（")
-		builder.WriteString(info.WeekStart)
-		builder.WriteString("~")
-		builder.WriteString(info.WeekEnd)
-		builder.WriteString("）**\n\n")
-		if info.DutyDorm != "" {
-			builder.WriteString("**本周包干区寝室：")
-			builder.WriteString(info.DutyDorm)
-			builder.WriteString("**\n\n")
-		}
-	}
+	writeDailyReportHeader(&builder, reportDate, info)
 	if len(records) == 0 {
 		builder.WriteString("今日暂无记录！")
 	} else {
@@ -881,15 +882,74 @@ func (a *App) formatDailyReportMessage(today string, deductions, waiting []map[s
 		}
 		builder.WriteString("\n对扣分项目有异议请及时私信纪检委员申诉")
 	}
-	atMobiles := []string{}
-	if dailyReportShouldRemindDutyDorm(reportDate, info) {
-		phone := strings.TrimSpace(info.DutyDormPhone)
-		builder.WriteString("\n本周的包干区请寝室长/负责人@")
-		builder.WriteString(phone)
-		builder.WriteString("做好任务分工")
-		atMobiles = append(atMobiles, phone)
-	}
+	atMobiles := appendDailyReportDutyDormReminder(&builder, reportDate, info)
 	return builder.String(), atMobiles, nil
+}
+
+// formatDailyReportPlaceholder 构造「内网不可用」时的降级播报：保留日期、周次、
+// 本局包干区寝室这些本地就能拿到的信息，把记录区换成一行 ERROR:网络错误，
+// 其余模板（含包干区 @ 提醒）与正常播报一致。
+func (a *App) formatDailyReportPlaceholder(today string) (string, []string, error) {
+	reportDate, err := parseReportDate(today)
+	if err != nil {
+		return "", nil, err
+	}
+	info, err := a.dailyReportSemesterInfo(reportDate)
+	if err != nil {
+		return "", nil, err
+	}
+	var builder strings.Builder
+	writeDailyReportHeader(&builder, reportDate, info)
+	builder.WriteString("ERROR:网络错误")
+	atMobiles := appendDailyReportDutyDormReminder(&builder, reportDate, info)
+	return builder.String(), atMobiles, nil
+}
+
+// dailyReportNetworkFailure 判断抓取状态是否属于「VPN/内网连不上」这类网络故障。
+// 只有这类故障才降级发送占位播报；格式化失败、配置错误等仍然按失败处理。
+func dailyReportNetworkFailure(status string) bool {
+	switch status {
+	case "VPN登录失败", "内网登录失败", "内网地址错误", "扣分抓取失败", "未指定条目抓取失败":
+		return true
+	}
+	return false
+}
+
+// writeDailyReportHeader 写「## 标题 / 日期 / 周次 / 包干区寝室」这段公共抬头。
+func writeDailyReportHeader(builder *strings.Builder, reportDate time.Time, info *dailyReportSemesterInfo) {
+	builder.WriteString("## 警务化扣分通知\n\n")
+	builder.WriteString("**日期：")
+	builder.WriteString(reportDate.Format("2006-01-02"))
+	builder.WriteString("**\n\n")
+	if info == nil {
+		return
+	}
+	builder.WriteString("**周次：")
+	builder.WriteString(info.SemesterName)
+	builder.WriteString("第")
+	builder.WriteString(strconv.Itoa(info.WeekIndex + 1))
+	builder.WriteString("周（")
+	builder.WriteString(info.WeekStart)
+	builder.WriteString("~")
+	builder.WriteString(info.WeekEnd)
+	builder.WriteString("）**\n\n")
+	if info.DutyDorm != "" {
+		builder.WriteString("**本周包干区寝室：")
+		builder.WriteString(info.DutyDorm)
+		builder.WriteString("**\n\n")
+	}
+}
+
+// appendDailyReportDutyDormReminder 追加包干区寝室长的 @ 提醒行，并返回要 @ 的手机号。
+func appendDailyReportDutyDormReminder(builder *strings.Builder, reportDate time.Time, info *dailyReportSemesterInfo) []string {
+	if !dailyReportShouldRemindDutyDorm(reportDate, info) {
+		return nil
+	}
+	phone := strings.TrimSpace(info.DutyDormPhone)
+	builder.WriteString("\n\n本周的包干区请寝室长/负责人@")
+	builder.WriteString(phone)
+	builder.WriteString("做好任务分工")
+	return []string{phone}
 }
 
 func markdownEscapeTableCell(s string) string {
