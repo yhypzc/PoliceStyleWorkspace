@@ -78,7 +78,7 @@
 
 ### 区队名称与每日通报表导入
 
-工作台第一个卡片为「区队」，显示当前区队名称（默认 `24网安二`），点击后在弹窗中修改；名称存放在单列表 `squad(squad_name)` 中，由 `models.CreateSquadTable` 在初始化时建表并写入默认值，接口为 `GET /api/squad` 与 `PUT /api/squad`。
+工作台第一个卡片为「区队」，显示当前区队名称（**默认空**，需自行设置），点击后在弹窗中修改；名称存放在单列表 `squad(squad_name)` 中，由 `models.CreateSquadTable` 在初始化时建表（`defaultSquadName` 为空时不预置任何行），接口为 `GET /api/squad` 与 `PUT /api/squad`。未设置时，每日通报表导入与日常检查表导入会提示「未配置区队名称」并拒绝导入。
 
 常规扣分记录的「导入 Excel」除导入模板外，还兼容信网学院每日下发的《警务化管理扣分表》（`.data/` 下样例），识别逻辑见 `handlers/deduction.go:parseMassNoticeRows`：
 
@@ -245,6 +245,10 @@
 
 - `postDingTalk` 使用钉钉 `markdown` 消息格式发送；有手机号时 payload 包含 `at: { atMobiles, isAtAll:false }`，不是只在文本里拼接 `@`。
 
+- **数据来源系统分流**：`daily_report_config.system_type` 决定抓哪个系统（`models.DailyReportSystemSutu` / `DailyReportSystemXinwang`）：
+  `0` = 素拓系统（旧的警务化管理页面，走原来的抓取流程，默认值）；`1` = 信网学院督察分队警务化管理系统。
+  两个系统共用同一条 VPN 通道，所以分流点在 **`vpnLoginSession` 成功之后**：`1` 走 `fetchXinwangDailyReport`（`handlers/xinwang.go`：先 `GET /api/health` 建立 aTrust 网关会话，再 `POST /api/auth/login` 拿 Bearer token，用本地「区队名称」去 `/api/squads` 换 `squadId`，然后抓 `dormitory`/`roll_call`/`life_order`/`school_supervisor` 四类扣分并**直接落库**），其余走原有的内网登录 → 抓取 → 格式化流程。老库首次启动会自动补 `system_type` 列（默认 0），行为与升级前一致。
+
 - **内网不可用时的降级播报**：`fetchDailyReport` 失败后，若属于 VPN/内网网络故障（`VPN登录失败`、`内网登录失败`、`内网地址错误`、`扣分抓取失败`、`未指定条目抓取失败`，见 `dailyReportNetworkFailure`），仍用本地就能拿到的日期/周次/包干区寝室拼一条降级播报发出，记录区换成一行 `ERROR:网络错误`，包干区 @ 提醒照旧。日志状态记成 `VPN登录失败（已降级发送）` 这类，方便区分「内网挂了」和「钉钉没发出去」；`播报格式化失败` 这类代码/配置问题不降级。
 
 - 抓取原始响应通过 `daily_report_cache` 去重保存，日志通过 `raw_id` 引用；删除日志或机器人时会检查缓存是否仍被其他日志引用。
@@ -292,6 +296,8 @@
 ## **登录与鉴权**
 
 会话管理基于session。
+
+**未登录时的静态资源隔离**：登录页是单独内嵌的一页（`loginpage/login.html`，`//go:embed` 进二进制，纯 HTML + 内联 CSS/JS，不引用任何 `assets/*`），由 `/login` 与 `/` 提供，且带 `Cache-Control: no-store`；除 `/login`、`/`、`/favicon.ico`、`/icon.png` 外，**所有业务页面与 `/assets/*`（含前端 bundle）都要求已登录**，未登录一律 302 到 `/login`。这样未登录状态下拿不到 `main-*.js`，也就看不到里面的接口路径与业务规则。已登录访问 `/` 或 `/login` 会 302 到 `/workspace`。实现见 `main.go` 的 `isLoggedIn` / `requireLogin` / `spaHandler`。
 
 登录入口为 `POST /api/login`，实现位于 `handlers/app.go:Login`：
 
@@ -370,14 +376,14 @@ API 鉴权：
 |`police_style_records_multi_subrecords`|`id`|`id`, `submit_date`, `dorm_name`, `content`, `score`|寝室整体差扣分主记录。|
 |`subrecords_for_police_style_records_multi_subrecords`|`id`|`id`, `belongs_to`, `content`|寝室整体差子项。|
 |`ownership_multi_subrecords`|`(subrecord_id, student_id)`|`subrecord_id`, `student_id`|寝室整体差子项与负责学生关系。|
-|`daily_report_config`|`aes_key`|VPN/内网账号、密码、地址、播报时间、启用状态、自动入库|每日播报配置。密码字段加密存储；`auto_import` 开启后每次日志入库自动导入常规扣分表。|
+|`daily_report_config`|`aes_key`|VPN/内网账号、密码、地址、播报时间、启用状态、自动入库、数据来源系统|每日播报配置。密码字段加密存储；`auto_import` 开启后每次日志入库自动导入常规扣分表；`system_type` 为 `0`（素拓系统，默认）或 `1`（信网学院督察分队警务化管理系统）。|
 |`dingtalk_webbook_robots`|`robot_name`|`robot_name`, `dingtalk_webbook_url`, `dingtalk_webbook_password`, `set_status`, `aes_key`|钉钉机器人配置。URL 和加签密钥加密存储。|
 |`daily_report_cache`|`id`|`id`, `response_raw`|播报抓取原始响应缓存。|
 |`daily_report_log`|`(robot_name, op_time)`|`op_time`, `op_status`, `fetch_content`, `robot_name`, `raw_id`|播报日志，`raw_id` 指向原始响应缓存。|
 |`daily_report_auto_run`|`run_key`|`run_key`, `op_time`|自动播报防重复执行记录。|
 |`report_events`|`id`|`id`, `scheduled_time`, `status`, `content`, `logs`|定时通知。`status` 为 `0` 未播报／`1` 播报成功／`2` 播报失败；`content` 为播报内容（可含 `@手机号`），`logs` 逐行追加发送结果。|
 |`report_event_to_robots`|`(report_id, report_robot_id)`|`report_id`, `report_robot_id`|定时通知与钉钉机器人的多对多关系，`report_id` 外键指向 `report_events(id)`，`report_robot_id` 外键指向 `dingtalk_webbook_robots(robot_name)`。|
-|`squad`|`squad_name`|`squad_name`|当前区队名称（单列单行，默认 `24网安二`），用于每日通报表导入时过滤本区队记录。|
+|`squad`|`squad_name`|`squad_name`|当前区队名称（单列单行，默认空、需自行设置），用于每日通报表导入时过滤本区队记录。|
 
 ```SQL
 CREATE TABLE squad (

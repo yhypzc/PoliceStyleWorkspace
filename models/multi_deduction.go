@@ -213,6 +213,12 @@ func multiRecordID(r MultiDeductionRecord) string {
 	raw := fmt.Sprintf("%s\x1f%s\x1f%s\x1f%g", r.SubmitDate, r.DormName, r.Content, r.Score)
 	return "xd_" + fmt.Sprintf("%x", md5.Sum([]byte(raw)))[3:]
 }
+
+// MultiDeductionRecordID 暴露寝室整体差母项的 ID 计算方式，
+// 供外部系统导入时判断「这条是否已经落过库」。
+func MultiDeductionRecordID(r MultiDeductionRecord) string {
+	return multiRecordID(r)
+}
 func multiSubrecordID(s MultiDeductionSubrecord) string {
 	raw := s.BelongsTo + "\x1f" + s.Content + "\x1f" + strings.Join(s.StudentIDs, ",")
 	return "xd_s_" + fmt.Sprintf("%x", md5.Sum([]byte(raw)))[5:]

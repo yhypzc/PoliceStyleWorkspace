@@ -159,8 +159,11 @@ func (a *App) runDailyReport(today string, requireEnabled bool) error {
 		return fmt.Errorf("没有启用的钉钉机器人")
 	}
 
-	// 每日播报日志入库之后：若配置开启自动入库，把本批抓取记录导入常规扣分表
-	a.autoImportDailyReportRecords(config, responseRaw)
+	// 每日播报日志入库之后：若配置开启自动入库，把本批抓取记录导入常规扣分表。
+	// 新系统在抓取阶段就已经直接落库，不需要再走「导出制表 → 导入解析」这条老路。
+	if config.SystemType == models.DailyReportSystemSutu {
+		a.autoImportDailyReportRecords(config, responseRaw)
+	}
 
 	// 每周五发送周汇总。周汇总只读本地库，和本次抓取成功与否无关，
 	// 所以放在 failures 判断之前，内网挂了也不影响周报。
@@ -190,12 +193,17 @@ func (a *App) runDailyReport(today string, requireEnabled bool) error {
 	return nil
 }
 
-
+// 每日播报的数据来源系统类型见 models.DailyReportSystemSutu / DailyReportSystemXinwang。
 func (a *App) fetchDailyReport(config *models.DailyReportConfig, today string) (string, string, string, []string) {
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Timeout: 30 * time.Second, Jar: jar}
 	if _, err := vpnLoginSession(client, config); err != nil {
 		return "VPN登录失败", err.Error(), "", nil
+	}
+	// 两个系统共用同一条 VPN 通道，所以分流放在 VPN 登录成功之后。
+	// 0 = 素拓系统（旧流程）；1 = 信网学院督察分队警务化管理系统（新系统）。
+	if config.SystemType == models.DailyReportSystemXinwang {
+		return a.fetchXinwangDailyReport(client, config, today)
 	}
 	policeSession, err := policeLoginSession(client, config)
 	if err != nil {
@@ -848,17 +856,31 @@ func policeLogin(client *http.Client, config *models.DailyReportConfig) (string,
 }
 
 func (a *App) formatDailyReportMessage(today string, deductions, waiting []map[string]any) (string, []string, error) {
+	return a.formatDailyReportRecords(today, unappealedReportRecords(deductions, waiting))
+}
+
+// formatDailyReportRecords 按统一格式生成播报正文（新旧系统共用）。
+func (a *App) formatDailyReportRecords(today string, records []dailyReportRecord) (string, []string, error) {
+	return a.formatDailyReportRecordsWithNote(today, records, "")
+}
+
+// formatDailyReportRecordsWithNote 同上，只是会在记录表前面多插一行备注
+// （新系统用它显示「本区队在年级里的排名」）。note 为空时与上面完全一致。
+func (a *App) formatDailyReportRecordsWithNote(today string, records []dailyReportRecord, note string) (string, []string, error) {
 	reportDate, err := parseReportDate(today)
 	if err != nil {
 		return "", nil, err
 	}
-	records := unappealedReportRecords(deductions, waiting)
 	info, err := a.dailyReportSemesterInfo(reportDate)
 	if err != nil {
 		return "", nil, err
 	}
 	var builder strings.Builder
 	writeDailyReportHeader(&builder, reportDate, info)
+	if note != "" {
+		builder.WriteString(note)
+		builder.WriteString("\n\n")
+	}
 	if len(records) == 0 {
 		builder.WriteString("今日暂无记录！")
 	} else {
@@ -909,7 +931,8 @@ func (a *App) formatDailyReportPlaceholder(today string) (string, []string, erro
 // 只有这类故障才降级发送占位播报；格式化失败、配置错误等仍然按失败处理。
 func dailyReportNetworkFailure(status string) bool {
 	switch status {
-	case "VPN登录失败", "内网登录失败", "内网地址错误", "扣分抓取失败", "未指定条目抓取失败":
+	case "VPN登录失败", "内网登录失败", "内网地址错误", "扣分抓取失败", "未指定条目抓取失败",
+		"新系统地址错误", "新系统登录失败", "新系统扣分抓取失败":
 		return true
 	}
 	return false
@@ -1323,7 +1346,6 @@ func (a *App) formatWeeklySummaryMarkdown(today string) (string, error) {
 
 	return builder.String(), nil
 }
-
 
 func dailyReportShouldRemindDutyDorm(day time.Time, info *dailyReportSemesterInfo) bool {
 	if info == nil || info.DutyDorm == "" || strings.TrimSpace(info.DutyDormPhone) == "" {

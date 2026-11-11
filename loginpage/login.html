@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>登录 - 纪检工作台</title>
+  <link rel="icon" href="/favicon.ico">
+  <!-- 只引用样式表（不含业务脚本）：未登录也拿不到 main-*.js -->
+  <link rel="stylesheet" crossorigin href="__MAIN_CSS__">
+</head>
+<body>
+<div id="app">
+  <div class="auth-shell">
+    <section class="auth-brand">
+      <img src="/icon.png" alt="" style="width: 100px; height: 100px; object-fit: contain;">
+      <div><h1>纪检工作台</h1><p>Police Style Workspace</p></div>
+    </section>
+    <main class="auth-right-wrap">
+      <form id="login-form" class="el-form el-form--default el-form--label-top form art-card">
+        <h2 class="title">欢迎登录</h2>
+        <p class="sub-title">请输入管理员账号和密码</p>
+        <div class="el-form-item asterisk-left el-form-item--label-top">
+          <label class="el-form-item__label" for="login-username">用户名</label>
+          <div class="el-form-item__content">
+            <div class="el-input">
+              <div class="el-input__wrapper" tabindex="-1">
+                <input id="login-username" class="el-input__inner" type="text" autocomplete="username" tabindex="0">
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="el-form-item asterisk-left el-form-item--label-top">
+          <label class="el-form-item__label" for="login-password">密码</label>
+          <div class="el-form-item__content">
+            <div class="el-input el-input--suffix">
+              <div class="el-input__wrapper" tabindex="-1">
+                <input id="login-password" class="el-input__inner" type="password" autocomplete="current-password" tabindex="0">
+                <span class="el-input__suffix"><span class="el-input__suffix-inner"></span></span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <button id="login-submit" aria-disabled="false" type="submit" class="el-button el-button--primary custom-height">
+          <span class="">登录</span>
+        </button>
+      </form>
+    </main>
+    <footer class="site-footer">
+      作者 <a href="https://yhypzc.github.io/" target="_blank">yhypzc</a> · <a href="https://github.com/yhypzc/PoliceStyleWorkspace" target="_blank">项目仓库</a>
+    </footer>
+  </div>
+</div>
+<script>
+(function () {
+  var form = document.getElementById('login-form');
+  var userInput = document.getElementById('login-username');
+  var passInput = document.getElementById('login-password');
+  var submit = document.getElementById('login-submit');
+  var label = submit.querySelector('span');
+
+  // 与 Element Plus 的 ElMessage 同款提示（样式来自 main.css）
+  function toast(text) {
+    var el = document.createElement('div');
+    el.className = 'el-message el-message--error is-closable';
+    el.style.zIndex = '9999';
+    var p = document.createElement('p');
+    p.className = 'el-message__content';
+    p.textContent = text;
+    el.appendChild(p);
+    document.body.appendChild(el);
+    setTimeout(function () { el.remove(); }, 3000);
+  }
+
+  function setBusy(busy) {
+    submit.disabled = busy;
+    submit.setAttribute('aria-disabled', busy ? 'true' : 'false');
+    if (busy) {
+      submit.classList.add('is-disabled', 'is-loading');
+      label.textContent = '登录中…';
+    } else {
+      submit.classList.remove('is-disabled', 'is-loading');
+      label.textContent = '登录';
+    }
+  }
+
+  form.addEventListener('submit', async function (event) {
+    event.preventDefault();
+    var username = userInput.value.trim();
+    var password = passInput.value;
+    if (!username) { toast('请输入用户名'); userInput.focus(); return; }
+    if (!password) { toast('请输入密码'); passInput.focus(); return; }
+
+    setBusy(true);
+    try {
+      var res = await fetch('/api/login', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Login-Timestamp': String(Date.now())
+        },
+        body: JSON.stringify({ username: username, password: password, timestamp: Date.now() })
+      });
+      var data = null;
+      try { data = await res.json(); } catch (e) { data = null; }
+      if (!res.ok) {
+        setBusy(false);
+        toast((data && (data.error || data.message)) || ('登录失败（' + res.status + '）'));
+        passInput.select();
+        return;
+      }
+      // 必须把 CSRF token 交给主界面：它存在 sessionStorage 里，
+      // 之后所有 POST/PUT/DELETE（含退出登录）都要带上它，否则一律 403。
+      try { sessionStorage.setItem('PSW_CSRF_TOKEN', (data && data.csrf_token) || ''); } catch (e) {}
+      location.replace('/workspace');
+    } catch (err) {
+      setBusy(false);
+      toast('网络异常，请重试');
+    }
+  });
+})();
+</script>
+</body>
+</html>

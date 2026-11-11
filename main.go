@@ -25,6 +25,39 @@ import (
 //go:embed static
 var embeddedStatic embed.FS
 
+//go:embed loginpage/login.html
+var loginPageTemplate string
+
+// buildLoginPage 把登录页里的 __MAIN_CSS__ 换成当前构建产物的样式表路径。
+// 登录页只引用样式（不含业务脚本），所以样式表本身不需要鉴权。
+func buildLoginPage(staticFS fs.FS) []byte {
+	css := ""
+	if entries, err := fs.Glob(staticFS, "assets/main-*.css"); err == nil && len(entries) > 0 {
+		css = "/" + entries[0]
+	}
+	return []byte(strings.ReplaceAll(loginPageTemplate, "__MAIN_CSS__", css))
+}
+
+// isLoggedIn 只读会话、不刷新空闲计时，供静态资源鉴权使用。
+func isLoggedIn(app *handlers.App, r *http.Request) bool {
+	if app == nil || app.Sessions == nil {
+		return false
+	}
+	_, ok := app.Sessions.GetPassive(r)
+	return ok
+}
+
+// requireLogin 包住业务页面与静态资源：未登录直接跳登录页。
+func requireLogin(app *handlers.App, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !isLoggedIn(app, r) {
+			http.Redirect(w, r, "/login", http.StatusFound)
+			return
+		}
+		next(w, r)
+	}
+}
+
 // sessionIdleTimeout is how long a session survives without user activity. It is
 // an idle window, not a fixed lifetime: every request that counts as activity
 // (and the frontend's explicit heartbeat) pushes the deadline forward.
@@ -76,34 +109,24 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /students", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFileFS(w, r, staticFS, "students.html")
-	})
-	mux.HandleFunc("GET /deductions", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFileFS(w, r, staticFS, "deductions.html")
-	})
-	mux.HandleFunc("GET /multi-deductions", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFileFS(w, r, staticFS, "multi-deductions.html")
-	})
-	mux.HandleFunc("GET /semester", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFileFS(w, r, staticFS, "semester.html")
-	})
-	mux.HandleFunc("GET /dorms", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFileFS(w, r, staticFS, "dorms.html")
-	})
-	mux.HandleFunc("GET /daily-management", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFileFS(w, r, staticFS, "daily-management.html")
-	})
-	mux.HandleFunc("GET /monthly-export", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFileFS(w, r, staticFS, "monthly-export.html")
-	})
-	mux.HandleFunc("GET /daily-report", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFileFS(w, r, staticFS, "workspace.html")
-	})
-	mux.HandleFunc("GET /report-events", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFileFS(w, r, staticFS, "report-events.html")
-	})
-	mux.HandleFunc("/", spaHandler(staticFS))
+	// 业务页面统一走 requireLogin：未登录一律跳回登录页，避免未登录就把
+	// 前端 bundle（含全部接口路径与业务规则）下载走。
+	for route, page := range map[string]string{
+		"/students":         "students.html",
+		"/deductions":       "deductions.html",
+		"/multi-deductions": "multi-deductions.html",
+		"/semester":         "semester.html",
+		"/dorms":            "dorms.html",
+		"/daily-management": "daily-management.html",
+		"/monthly-export":   "monthly-export.html",
+		"/daily-report":     "workspace.html",
+		"/report-events":    "report-events.html",
+	} {
+		mux.HandleFunc("GET "+route, requireLogin(app, func(w http.ResponseWriter, r *http.Request) {
+			http.ServeFileFS(w, r, staticFS, page)
+		}))
+	}
+	mux.HandleFunc("/", spaHandler(staticFS, func(r *http.Request) bool { return isLoggedIn(app, r) }, buildLoginPage(staticFS)))
 	mux.HandleFunc("POST /api/login", app.Login)
 	mux.Handle("POST /api/change-password", middleware.RequireAuth(sessionStore, http.HandlerFunc(app.ChangePassword)))
 	mux.Handle("GET /api/check-auth", middleware.RequireAuth(sessionStore, http.HandlerFunc(app.CheckAuth)))
@@ -342,16 +365,38 @@ func (w *rollingLog) Close() error {
 	return closeErr
 }
 
-func spaHandler(staticFS fs.FS) http.HandlerFunc {
+func spaHandler(staticFS fs.FS, authed func(*http.Request) bool, loginPage []byte) http.HandlerFunc {
 	fileServer := http.FileServer(http.FS(staticFS))
+	serveLogin := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(loginPage)
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
-		if path == "/" {
-			http.ServeFileFS(w, r, staticFS, "login.html")
+		// 登录页本身必须公开；未登录访问其它任何页面/资源都跳回登录页，
+		// 这样前端 bundle 不会在未登录状态下被下载。
+		// /login 始终提供登录页：CSRF 过期时前端会跳到 /login 让用户重新登录，
+		// 若这里把已登录用户弹回 /workspace，就会来回跳、退不出去。
+		if path == "/login" {
+			serveLogin(w, r)
 			return
 		}
-		if path == "/login" {
-			http.ServeFileFS(w, r, staticFS, "login.html")
+		if path == "/" {
+			if authed(r) {
+				http.Redirect(w, r, "/workspace", http.StatusFound)
+				return
+			}
+			serveLogin(w, r)
+			return
+		}
+		// 图标与样式表不属于业务内容，放行（登录页要用它们还原原样式）
+		if path == "/favicon.ico" || path == "/icon.png" || strings.HasSuffix(path, ".css") {
+			fileServer.ServeHTTP(w, r)
+			return
+		}
+		if !authed(r) {
+			http.Redirect(w, r, "/login", http.StatusFound)
 			return
 		}
 		if path == "/change-password" {

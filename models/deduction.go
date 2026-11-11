@@ -326,6 +326,11 @@ func generateDeductionRecordID(r DeductionRecord) string {
 	return id
 }
 
+// DeductionRecordID 暴露常规扣分记录的 ID 计算方式（与入库时完全一致），
+// 供外部系统导入时判断「这条是否已在库里」，以及给未入库的记录生成稳定 ID。
+func DeductionRecordID(r DeductionRecord) string {
+	return generateDeductionRecordID(r)
+}
 func UpdateDeductionRecord(db *sql.DB, id string, r DeductionRecord) error {
 	r.StudentName = strings.TrimSpace(r.StudentName)
 	if r.StudentName == "" {

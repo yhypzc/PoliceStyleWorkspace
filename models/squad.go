@@ -7,10 +7,10 @@ import (
 	"strings"
 )
 
-// defaultSquadName seeds the squadron table on first run. The daily
-// 警务化管理通报 workbooks list every 区队, and the importer only keeps the
-// rows belonging to the configured squadron.
-const defaultSquadName = "24网安二"
+// defaultSquadName 是首次运行时预置的区队名。保持为空：不同的区队各自设置自己的
+// 名称，程序不再预置任何具体区队。为空时 squad 表不插入任何行，GetSquadName 返回 ""，
+// 依赖区队名的导入功能会提示「未配置区队名称」。
+const defaultSquadName = ""
 
 // CreateSquadTable creates the single-column squadron table and seeds the
 // default name when the table is empty.
@@ -25,6 +25,10 @@ func CreateSquadTable(db *sql.DB) error {
 		return err
 	}
 	if count > 0 {
+		return nil
+	}
+	// 没有默认区队时让表保持为空，避免写入一个空的区队名
+	if defaultSquadName == "" {
 		return nil
 	}
 	_, err := db.Exec(`INSERT INTO squad (squad_name) VALUES (?)`, defaultSquadName)

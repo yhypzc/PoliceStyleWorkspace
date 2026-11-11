@@ -13,6 +13,15 @@ import (
 	"time"
 )
 
+// 每日播报的数据来源系统类型，落库在 daily_report_config.system_type。
+const (
+	// DailyReportSystemSutu 素拓系统：旧的警务化管理页面，沿用原有抓取流程。
+	DailyReportSystemSutu = 0
+	// DailyReportSystemXinwang 信网学院督察分队警务化管理系统：新系统，
+	// 走 Bearer JWT 的 JSON 接口，抓取逻辑暂未实现。
+	DailyReportSystemXinwang = 1
+)
+
 type DailyReportConfig struct {
 	AESKey             []byte `json:"-"`
 	VPNLoginURL        string `json:"vpn_login_url"`
@@ -25,6 +34,10 @@ type DailyReportConfig struct {
 	FetchTime          string `json:"fetch_time_everyday"`
 	SetStatus          int    `json:"set_status"`
 	AutoImport         int    `json:"auto_import"`
+	// SystemType 决定每日播报从哪个系统抓数据：
+	//   0 = 素拓系统（旧的警务化管理页面，走原来的抓取流程）
+	//   1 = 信网学院督察分队警务化管理系统（新系统，抓取暂未实现）
+	SystemType int `json:"system_type"`
 }
 type DingTalkRobot struct {
 	Name      string `json:"robot_name"`
@@ -44,7 +57,7 @@ type DailyReportLog struct {
 }
 
 func CreateDailyReportTables(db *sql.DB) error {
-	_, err := db.Exec(`PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS daily_report_config(aes_key BLOB PRIMARY KEY, vpn_login_url TEXT, username_vpn TEXT, password_vpn BLOB, vpn_police_style_server_url TEXT, username_police_style_server TEXT, password_police_style_server BLOB, fetch_time_everyday TEXT, set_status INT, auto_import INT DEFAULT 0); CREATE TABLE IF NOT EXISTS dingtalk_webbook_robots(robot_name TEXT PRIMARY KEY, dingtalk_webbook_url BLOB, dingtalk_webbook_password BLOB, set_status INT, aes_key BLOB, FOREIGN KEY(aes_key) REFERENCES daily_report_config(aes_key)); CREATE TABLE IF NOT EXISTS daily_report_cache(id TEXT PRIMARY KEY, response_raw TEXT); CREATE TABLE IF NOT EXISTS daily_report_auto_run(run_key TEXT PRIMARY KEY, op_time TEXT)`)
+	_, err := db.Exec(`PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS daily_report_config(aes_key BLOB PRIMARY KEY, vpn_login_url TEXT, username_vpn TEXT, password_vpn BLOB, vpn_police_style_server_url TEXT, username_police_style_server TEXT, password_police_style_server BLOB, fetch_time_everyday TEXT, set_status INT, auto_import INT DEFAULT 0, system_type INT DEFAULT 0); CREATE TABLE IF NOT EXISTS dingtalk_webbook_robots(robot_name TEXT PRIMARY KEY, dingtalk_webbook_url BLOB, dingtalk_webbook_password BLOB, set_status INT, aes_key BLOB, FOREIGN KEY(aes_key) REFERENCES daily_report_config(aes_key)); CREATE TABLE IF NOT EXISTS daily_report_cache(id TEXT PRIMARY KEY, response_raw TEXT); CREATE TABLE IF NOT EXISTS daily_report_auto_run(run_key TEXT PRIMARY KEY, op_time TEXT)`)
 	if err != nil {
 		return err
 	}
@@ -52,17 +65,17 @@ func CreateDailyReportTables(db *sql.DB) error {
 	if err != nil {
 		return err
 	}
-	return ensureDailyReportConfigColumn(db)
+	return ensureDailyReportConfigColumns(db)
 }
 
-// ensureDailyReportConfigColumn adds the auto_import column to an existing
-// daily_report_config table created before that feature was introduced.
-func ensureDailyReportConfigColumn(db *sql.DB) error {
+// ensureDailyReportConfigColumns 给早期创建的 daily_report_config 补齐后加的列：
+// auto_import（自动入库）与 system_type（每日播报的数据来源系统）。
+func ensureDailyReportConfigColumns(db *sql.DB) error {
 	rows, err := db.Query(`PRAGMA table_info(daily_report_config)`)
 	if err != nil {
 		return err
 	}
-	has := false
+	columns := map[string]bool{}
 	for rows.Next() {
 		var cid, notnull, pk int
 		var name, typ string
@@ -71,16 +84,21 @@ func ensureDailyReportConfigColumn(db *sql.DB) error {
 			rows.Close()
 			return err
 		}
-		if name == "auto_import" {
-			has = true
-		}
+		columns[name] = true
 	}
 	rows.Close()
-	if has {
-		return nil
+	if !columns["auto_import"] {
+		if _, err := db.Exec(`ALTER TABLE daily_report_config ADD COLUMN auto_import INT DEFAULT 0`); err != nil {
+			return err
+		}
 	}
-	_, err = db.Exec(`ALTER TABLE daily_report_config ADD COLUMN auto_import INT DEFAULT 0`)
-	return err
+	if !columns["system_type"] {
+		// 已有配置默认按素拓系统（旧流程）处理，行为保持不变
+		if _, err := db.Exec(`ALTER TABLE daily_report_config ADD COLUMN system_type INT DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 const createDailyReportLogSQL = `CREATE TABLE IF NOT EXISTS daily_report_log(
@@ -140,7 +158,7 @@ func decryptReport(key, data []byte) (string, error) {
 func GetDailyReportConfig(db *sql.DB) (*DailyReportConfig, error) {
 	var c DailyReportConfig
 	var p, pp []byte
-	err := db.QueryRow(`SELECT aes_key,vpn_login_url,username_vpn,password_vpn,vpn_police_style_server_url,username_police_style_server,password_police_style_server,fetch_time_everyday,set_status,auto_import FROM daily_report_config LIMIT 1`).Scan(&c.AESKey, &c.VPNLoginURL, &c.UsernameVPN, &p, &c.PoliceURL, &c.UsernamePolice, &pp, &c.FetchTime, &c.SetStatus, &c.AutoImport)
+	err := db.QueryRow(`SELECT aes_key,vpn_login_url,username_vpn,password_vpn,vpn_police_style_server_url,username_police_style_server,password_police_style_server,fetch_time_everyday,set_status,auto_import,system_type FROM daily_report_config LIMIT 1`).Scan(&c.AESKey, &c.VPNLoginURL, &c.UsernameVPN, &p, &c.PoliceURL, &c.UsernamePolice, &pp, &c.FetchTime, &c.SetStatus, &c.AutoImport, &c.SystemType)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -181,7 +199,8 @@ func SaveDailyReportConfig(db *sql.DB, c DailyReportConfig) error {
 			password_police_style_server = ?,
 			fetch_time_everyday = ?,
 			set_status = ?,
-			auto_import = ?
+			auto_import = ?,
+			system_type = ?
 		WHERE aes_key = ?`,
 		c.VPNLoginURL,
 		c.UsernameVPN,
@@ -192,6 +211,7 @@ func SaveDailyReportConfig(db *sql.DB, c DailyReportConfig) error {
 		c.FetchTime,
 		c.SetStatus,
 		c.AutoImport,
+		c.SystemType,
 		key,
 	)
 	if err != nil {
