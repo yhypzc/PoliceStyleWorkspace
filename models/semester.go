@@ -14,7 +14,8 @@ type Semester struct {
 	EndTime   string `json:"end_time"`
 }
 
-// Validate returns an error if the semester dates are not Friday→next Thursday.
+// Validate 校验学期日期：任意星期几都可以，只要结束日期晚于起始日期。
+// 周的切分由「每周管理设置」里的统计边界决定，与学期起止日是星期几无关。
 func (s *Semester) Validate() error {
 	if strings.TrimSpace(s.Name) == "" {
 		return errors.New("学期名称不能为空")
@@ -26,12 +27,6 @@ func (s *Semester) Validate() error {
 	end, err := time.Parse("2006-01-02", s.EndTime)
 	if err != nil {
 		return fmt.Errorf("结束日期格式错误: %w", err)
-	}
-	if start.Weekday() != time.Friday {
-		return errors.New("起始日期必须是周五")
-	}
-	if end.Weekday() != time.Thursday {
-		return errors.New("结束日期必须是周四")
 	}
 	if !end.After(start) {
 		return errors.New("结束日期必须在起始日期之后")

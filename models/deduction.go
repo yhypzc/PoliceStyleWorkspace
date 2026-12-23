@@ -19,6 +19,9 @@ type DeductionRecord struct {
 	Score                float64  `json:"score"`
 	IncludeWeekly        bool     `json:"include_weekly"`
 	SchoolSupervision    bool     `json:"-"`
+	// SourceUUID 是新系统（信网学院警务化管理系统）里这条记录的主键 UUID，
+	// 用于把本地记录和源系统记录对上；手动录入/旧系统的记录为空。
+	SourceUUID string `json:"source_uuid"`
 }
 
 // CreateDeductionTable creates the regular-deduction table. include_weekly is a
@@ -31,11 +34,46 @@ func CreateDeductionTable(db *sql.DB) error {
 		student_name VARCHAR(255),
 		content TEXT,
 		score REAL DEFAULT 0.0,
-		include_weekly INTEGER NOT NULL DEFAULT 1
+		include_weekly INTEGER NOT NULL DEFAULT 1,
+		source_uuid TEXT
 	)`); err != nil {
 		return err
 	}
-	return ensureIncludeWeeklyColumn(db)
+	if err := ensureIncludeWeeklyColumn(db); err != nil {
+		return err
+	}
+	return ensureDeductionSourceUUIDColumn(db)
+}
+
+// ensureDeductionSourceUUIDColumn 给老库补 source_uuid 列（新系统记录 UUID，可为空）。
+func ensureDeductionSourceUUIDColumn(db *sql.DB) error {
+	exists := false
+	rows, err := db.Query(`PRAGMA table_info(police_style_records_single_subrecords)`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, columnType string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "source_uuid" {
+			exists = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if exists {
+		return nil
+	}
+	_, err = db.Exec(`ALTER TABLE police_style_records_single_subrecords ADD COLUMN source_uuid TEXT`)
+	return err
 }
 
 // ensureIncludeWeeklyColumn upgrades databases created before include_weekly
@@ -72,6 +110,37 @@ func ensureIncludeWeeklyColumn(db *sql.DB) error {
 
 // includeWeeklyValue converts the boolean flag into the stored numeric value
 // (0 = not counted, 1 = counted).
+// nullableSourceUUID 空串写成 NULL（列可为空）。
+func nullableSourceUUID(value string) any {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	return strings.TrimSpace(value)
+}
+
+// FindDeductionRecordIDBySourceUUID 按新系统记录 UUID 查本地常规扣分记录 ID（判重用）。
+func FindDeductionRecordIDBySourceUUID(db *sql.DB, sourceUUID string) (string, bool, error) {
+	uuid := strings.TrimSpace(sourceUUID)
+	if uuid == "" {
+		return "", false, nil
+	}
+	var id string
+	err := db.QueryRow(`SELECT id FROM police_style_records_single_subrecords WHERE source_uuid = ? LIMIT 1`, uuid).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return id, true, nil
+}
+
+// SetDeductionRecordSourceUUID 给一条本地记录写入新系统记录 UUID。
+func SetDeductionRecordSourceUUID(db *sql.DB, id, sourceUUID string) error {
+	_, err := db.Exec(`UPDATE police_style_records_single_subrecords SET source_uuid=? WHERE id=?`, nullableSourceUUID(sourceUUID), id)
+	return err
+}
+
 func includeWeeklyValue(include bool) int {
 	if include {
 		return 1
@@ -82,11 +151,12 @@ func includeWeeklyValue(include bool) int {
 func ListDeductionRecords(db *sql.DB) ([]DeductionRecord, error) {
 	rows, err := db.Query(`SELECT r.id, r.submit_date, r.student_name,
 		COALESCE(GROUP_CONCAT(s.stu_name, ', '), ''),
-		COALESCE(GROUP_CONCAT(o.student_id, ','), ''), r.content, r.score, r.include_weekly
+		COALESCE(GROUP_CONCAT(o.student_id, ','), ''), r.content, r.score, r.include_weekly,
+		COALESCE(r.source_uuid, '')
 		FROM police_style_records_single_subrecords r
 		LEFT JOIN ownership_single_subrecords o ON o.record_id = r.id
 		LEFT JOIN students s ON s.id = o.student_id
-		GROUP BY r.id, r.submit_date, r.student_name, r.content, r.score, r.include_weekly
+		GROUP BY r.id, r.submit_date, r.student_name, r.content, r.score, r.include_weekly, r.source_uuid
 		ORDER BY r.id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("查询扣分记录失败: %w", err)
@@ -97,7 +167,7 @@ func ListDeductionRecords(db *sql.DB) ([]DeductionRecord, error) {
 		var r DeductionRecord
 		var studentIDs string
 		var includeWeekly int
-		if err := rows.Scan(&r.ID, &r.SubmitDate, &r.StudentName, &r.RecognizedStudents, &studentIDs, &r.Content, &r.Score, &includeWeekly); err != nil {
+		if err := rows.Scan(&r.ID, &r.SubmitDate, &r.StudentName, &r.RecognizedStudents, &studentIDs, &r.Content, &r.Score, &includeWeekly, &r.SourceUUID); err != nil {
 			return nil, fmt.Errorf("扫描扣分记录失败: %w", err)
 		}
 		r.IncludeWeekly = includeWeekly != 0
@@ -281,8 +351,8 @@ func CreateDeductionRecordWithOwnership(db *sql.DB, r DeductionRecord, studentID
 	r.RecognizedStudents = strings.Join(names, ", ")
 	r.ID = generateDeductionRecordID(r)
 	if _, err := tx.Exec(
-		`INSERT INTO police_style_records_single_subrecords (id, submit_date, student_name, content, score, include_weekly) VALUES (?, ?, ?, ?, ?, ?)`,
-		r.ID, r.SubmitDate, r.StudentName, r.Content, r.Score, includeWeeklyValue(r.IncludeWeekly),
+		`INSERT INTO police_style_records_single_subrecords (id, submit_date, student_name, content, score, include_weekly, source_uuid) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		r.ID, r.SubmitDate, r.StudentName, r.Content, r.Score, includeWeeklyValue(r.IncludeWeekly), nullableSourceUUID(r.SourceUUID),
 	); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint") {
 			return nil, fmt.Errorf("记录ID %q 已存在", r.ID)
@@ -337,8 +407,8 @@ func UpdateDeductionRecord(db *sql.DB, id string, r DeductionRecord) error {
 		return errors.New("学生姓名不能为空")
 	}
 	res, err := db.Exec(
-		`UPDATE police_style_records_single_subrecords SET submit_date=?, student_name=?, content=?, score=?, include_weekly=? WHERE id=?`,
-		r.SubmitDate, r.StudentName, r.Content, r.Score, includeWeeklyValue(r.IncludeWeekly), id,
+		`UPDATE police_style_records_single_subrecords SET submit_date=?, student_name=?, content=?, score=?, include_weekly=?, source_uuid=? WHERE id=?`,
+		r.SubmitDate, r.StudentName, r.Content, r.Score, includeWeeklyValue(r.IncludeWeekly), nullableSourceUUID(r.SourceUUID), id,
 	)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint") {

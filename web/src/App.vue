@@ -30,7 +30,7 @@ const dailyWeeks = ref<DailyWeek[]>([])
 const selectedDailyWeek = ref<number | null>(null)
 const dailyWeekData = ref<{ week: DailyWeek; rows: DailyStudentRow[] }>({ week: { index: 0, start: '', end: '', dates: [] }, rows: [] })
 const dailyManagementBusy = ref(false)
-const reportConfig = reactive({ vpn_login_url:'', username_vpn:'', password_vpn:'', vpn_police_style_server_url:'', username_police_style_server:'', password_police_style_server:'', fetch_time_everyday:'08:00', set_status:1, auto_import:0, system_type:0 })
+const reportConfig = reactive({ vpn_login_url:'', username_vpn:'', password_vpn:'', vpn_police_style_server_url:'', username_police_style_server:'', password_police_style_server:'', fetch_time_everyday:'08:00', set_status:1, auto_import:0, system_type:0, weekly_report_enabled:1, boundary_report_time:'' })
 const reportRobots = ref<any[]>([])
 const reportLogs = ref<any[]>([])
 const dailyReportBusy = ref(false)
@@ -372,14 +372,14 @@ const studentBatchDeleteSelection = ref<string[]>([])
 const studentBatchDeleteFilters = reactive({ universalEnabled: false, universal: '', fieldEnabled: false, fields: [{ field: 'id', value: '' }] })
 
 // ── Deduction state ──
-type Deduction = { id: string; submit_date: string; student_name: string; recognized_students: string; recognized_student_ids: string[]; content: string; score: string; include_weekly: boolean }
+type Deduction = { id: string; submit_date: string; student_name: string; recognized_students: string; recognized_student_ids: string[]; content: string; score: string; include_weekly: boolean; source_uuid?: string }
 const deductions = ref<Deduction[]>([])
 const deductionSearch = ref('')
 const deductionBusy = ref(false)
-const editingDeduction = ref<{ id: string; submit_date: string; student_name: string; content: string; score: string; include_weekly: boolean } | null>(null)
+const editingDeduction = ref<{ id: string; submit_date: string; student_name: string; content: string; score: string; include_weekly: boolean; source_uuid?: string } | null>(null)
 const editingRecognition = ref<Deduction | null>(null)
 const recognizedStudentIDs = ref<string[]>([])
-const deductionEditForm = reactive({ id: '', submit_date: '', student_name: '', content: '', score: '', include_weekly: true })
+const deductionEditForm = reactive({ id: '', submit_date: '', student_name: '', content: '', score: '', include_weekly: true, source_uuid: '' })
 // 「添加项目」表单：姓名、日期（日历+时刻表）、认定学生、扣分内容、分数、
 // 是否计入区队周扣分、扣分类型
 const deductionCreateVisible = ref(false)
@@ -395,7 +395,7 @@ const deductionCreateForm = reactive({
 })
 const deductionImportResult = ref<{ imported: number; errors?: string[] } | null>(null)
 const importResult = ref<{ imported: number; errors?: string[] } | null>(null)
-type MultiDeduction = { id: string; submit_date: string; dorm_name: string; content: string; score: number }
+type MultiDeduction = { id: string; submit_date: string; dorm_name: string; content: string; score: number; source_uuid?: string }
 type MultiSubrecord = { id: string; belongs_to: string; content: string; student_ids: string[]; student_names: string }
 const multiDeductions = ref<MultiDeduction[]>([])
 const multiDeductionBusy = ref(false)
@@ -405,10 +405,10 @@ const multiBatchDeleteVisible = ref(false)
 const multiBatchDeleteSelection = ref<string[]>([])
 const multiBatchDeleteFilters = reactive({ universalEnabled: false, universal: '', fieldEnabled: false, fields: [{ field: 'id', value: '' }], dateEnabled: false, dateRange: [] as string[] })
 const editingMultiDeduction = ref<MultiDeduction | null>(null)
-const multiDeductionForm = reactive({ submit_date: '', dorm_name: '', content: '', score: 0 })
+const multiDeductionForm = reactive({ submit_date: '', dorm_name: '', content: '', score: 0, school_supervision: true, source_uuid: '' })
 // 寝室整体差的「添加项目」表单：日期、寝室名称、扣分项目、分数
 const multiDeductionCreateVisible = ref(false)
-const multiDeductionCreateForm = reactive({ date: '', dorm_name: '', content: '', score: 0 })
+const multiDeductionCreateForm = reactive({ date: '', dorm_name: '', content: '', score: 0, school_supervision: true })
 const managingSubrecords = ref<MultiDeduction | null>(null)
 const multiSubrecords = ref<MultiSubrecord[]>([])
 const multiSubrecordForm = reactive({ id: '', content: '', student_ids: [] as string[] })
@@ -501,7 +501,10 @@ onMounted(async () => {
   if (await syncServerClock()) clockSyncTimer = setInterval(() => { void syncServerClock() }, 60_000)
   if (page.value === 'workspace') await loadWorkspaceStats()
   if (page.value === 'semester') await loadSemesters()
-  if (page.value === 'daily-management') await loadSemesters()
+  if (page.value === 'daily-management') {
+    await loadSemesters()
+    await restoreDailyManagement()
+  }
   if (page.value === 'daily-report') await loadDailyReport()
   if (page.value === 'report-events') await loadReportEventPage()
   if (page.value === 'dorms') await loadDorms()
@@ -539,7 +542,7 @@ async function syncServerClock(): Promise<boolean> {
 watch(page, (newPage) => {
   if (newPage === 'workspace') loadWorkspaceStats()
   if (newPage === 'semester') loadSemesters()
-  if (newPage === 'daily-management') loadSemesters()
+  if (newPage === 'daily-management') { loadSemesters(); loadWeeklySetting() }
   if (newPage === 'report-events') loadReportEventPage()
   if (newPage === 'dorms') loadDorms()
   if (newPage === 'students') loadStudents()
@@ -612,19 +615,11 @@ function startEdit() { editing.value = true }
 function cancelEdit() { editing.value = false; loadSemesters() }
 function onStartChange(val: string) {
   if (!val) return
-  const d = new Date(val)
-  if (d.getDay() !== 5) { ElMessage.warning('起始日期必须是周五'); newSemester.start_time = ''; return }
-  const end = new Date(d)
-  end.setDate(end.getDate() + 6)
-  // end date now manually selected
+  // 起始日任意可选：统计周由「每周管理设置」的边界决定，不再限制星期几
 }
 function onEditStartChange(val: string) {
-  const s = currentSemester.value
-  if (!s || !val) return
-  const d = new Date(val)
-  if (d.getDay() !== 5) { ElMessage.warning('起始日期必须是周五'); s.start_time = ''; return }
-  const end = new Date(d); end.setDate(end.getDate() + 6)
-  // end date now manually selected
+  if (!val) return
+  // 同 onStartChange：不再限制星期几
 }
 
 async function submitLogin() {
@@ -659,20 +654,58 @@ async function logout() {
 }
 async function openDailyManagementSemester(semester: Semester) {
   dailyManagementSemester.value = semester
-  const start = new Date(`${semester.start_time}T00:00:00`)
-  const end = new Date(`${semester.end_time}T00:00:00`)
-  const weeks: DailyWeek[] = []
-  for (let index = 0, cursor = new Date(start); cursor <= end; index++, cursor.setDate(cursor.getDate() + 7)) {
-    const weekEnd = new Date(cursor); weekEnd.setDate(weekEnd.getDate() + 6)
-    if (weekEnd > end) weekEnd.setTime(end.getTime())
-    const dates: string[] = []
-    for (const day = new Date(cursor); day <= weekEnd; day.setDate(day.getDate() + 1)) dates.push(formatLocalDate(day))
-    weeks.push({ index, start: formatLocalDate(cursor), end: formatLocalDate(weekEnd), dates })
+  // 周的切分由后端按「每周管理设置」的边界给出，前端不再按 7 天硬算
+  try {
+    const result = await api<{ weeks: DailyWeek[] }>(`/api/daily-management/${encodeURIComponent(semester.semester_name)}/weeks`, { cache: 'no-store' })
+    dailyWeeks.value = result.weeks || []
+  } catch (error: any) {
+    ElMessage.error(error.message)
+    dailyWeeks.value = []
   }
-  dailyWeeks.value = weeks
-  if (weeks.length) await selectDailyWeek(weeks[0].index)
+  if (dailyWeeks.value.length) await selectDailyWeek(dailyWeeks.value[0].index)
+  syncDailyManagementURL()
 }
-function closeDailyManagementSemester() { dailyManagementSemester.value = null; dailyWeeks.value = []; selectedDailyWeek.value = null; dailyWeekData.value = { week: { index: 0, start: '', end: '', dates: [] }, rows: [] } }
+
+// ── 日常综合管理：把「当前学期 / 周 / 视图」写进地址栏，刷新后原样恢复 ──────────
+function dailyManagementURL() {
+  const params = new URLSearchParams()
+  if (dailyManagementSemester.value) {
+    params.set('semester', dailyManagementSemester.value.semester_name)
+    if (selectedDailyWeek.value !== null) params.set('week', String(selectedDailyWeek.value))
+    if (dailySummaryVisible.value) params.set('view', 'summary')
+    else if (showWeekRecords.value) params.set('view', 'records')
+  }
+  const query = params.toString()
+  return query ? `/daily-management?${query}` : '/daily-management'
+}
+function syncDailyManagementURL() {
+  if (page.value !== 'daily-management') return
+  const target = dailyManagementURL()
+  if (target === location.pathname + location.search) return
+  history.replaceState(history.state, '', target)
+}
+// 刷新后按地址栏参数恢复原来的显示（学期、第几周、周详情/条目汇总/学期汇总）
+async function restoreDailyManagement() {
+  const params = new URLSearchParams(location.search)
+  const name = params.get('semester')
+  if (!name) return
+  const semester = semesters.value.find(item => item.semester_name === name)
+  if (!semester) {
+    // 学期已被删除或名字对不上：清掉无效参数，回到学期列表
+    history.replaceState(history.state, '', '/daily-management')
+    return
+  }
+  await openDailyManagementSemester(semester)
+  const week = Number(params.get('week'))
+  if (Number.isInteger(week) && week >= 0 && week < dailyWeeks.value.length && week !== selectedDailyWeek.value) {
+    await selectDailyWeek(week)
+  }
+  const view = params.get('view')
+  if (view === 'records' && !showWeekRecords.value) await toggleWeekRecords()
+  else if (view === 'summary' && !dailySummaryVisible.value) await openDailySummary()
+  syncDailyManagementURL()
+}
+function closeDailyManagementSemester() { dailyManagementSemester.value = null; dailyWeeks.value = []; selectedDailyWeek.value = null; dailySummaryVisible.value = false; showWeekRecords.value = false; dailyWeekData.value = { week: { index: 0, start: '', end: '', dates: [] }, rows: [] }; syncDailyManagementURL() }
 async function openDailySummary() {
   if (!dailyManagementSemester.value) return
   dailyManagementBusy.value = true
@@ -681,6 +714,7 @@ async function openDailySummary() {
     dailyWeeks.value = result.weeks
     dailySummaryRows.value = result.rows
     dailySummaryVisible.value = true
+    syncDailyManagementURL()
   } catch (error: any) { ElMessage.error(error.message) }
   finally { dailyManagementBusy.value = false }
 }
@@ -696,10 +730,88 @@ async function selectDailyWeek(index: number) {
     loadPunishmentList()
     if (showWeekRecords.value) loadWeekRecords()
   } catch (error: any) { ElMessage.error(error.message) }
-  finally { dailyManagementBusy.value = false }
+  finally { dailyManagementBusy.value = false; syncDailyManagementURL() }
 }
 function formatDailyDate(value: string) { return value.slice(5).replace('-', '/') }
-function closeDailySummary() { dailySummaryVisible.value = false }
+function closeDailySummary() { dailySummaryVisible.value = false; syncDailyManagementURL() }
+
+// ── 每日照片导出 ──────────────────────────────────────────────────────────
+const dailyPhotosVisible = ref(false)
+const dailyPhotosBusy = ref(false)
+const dailyPhotosDate = ref('')
+function openDailyPhotos() {
+  if (!dailyPhotosDate.value) dailyPhotosDate.value = formatLocalDate(new Date())
+  dailyPhotosVisible.value = true
+}
+async function exportDailyPhotos() {
+  if (!dailyPhotosDate.value || dailyPhotosBusy.value) return
+  dailyPhotosBusy.value = true
+  try {
+    const response = await fetch(`/api/daily-management/photos-export?date=${encodeURIComponent(dailyPhotosDate.value)}`, { credentials: 'same-origin' })
+    if (!response.ok) {
+      const text = await response.text()
+      let message = text
+      try { message = JSON.parse(text).error || text } catch {}
+      throw new Error(message || '导出失败')
+    }
+    const blob = await response.blob()
+    const count = Number(response.headers.get('X-Exported-Photos') || 0)
+    const objectURL = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = objectURL
+    link.download = `${dailyPhotosDate.value.replace(/-/g, '.')}照片.zip`
+    link.click()
+    URL.revokeObjectURL(objectURL)
+    ElMessage.success(`已导出 ${count} 张照片`)
+    dailyPhotosVisible.value = false
+  } catch (error: any) {
+    ElMessage.error(error?.message || '导出失败')
+  } finally {
+    dailyPhotosBusy.value = false
+  }
+}
+
+// ── 每周管理设置（每周统计边界）────────────────────────────────────────────
+const weeklySettingVisible = ref(false)
+const weeklySettingBusy = ref(false)
+const weeklySettingDesc = ref('')
+const weeklySetting = reactive({ weekday: 5, clock_time: '00:00' })
+const WEEKDAY_OPTIONS = [
+  { label: '周一', value: 1 }, { label: '周二', value: 2 }, { label: '周三', value: 3 },
+  { label: '周四', value: 4 }, { label: '周五', value: 5 }, { label: '周六', value: 6 },
+  { label: '周日', value: 0 },
+]
+function weekdayText(value: number) {
+  return (WEEKDAY_OPTIONS.find(item => item.value === value) || { label: '周五' }).label
+}
+async function loadWeeklySetting() {
+  try {
+    const result = await api<{ weekday: number; clock_time: string; description: string }>('/api/weekly-setting', { cache: 'no-store' })
+    weeklySetting.weekday = typeof result.weekday === 'number' ? result.weekday : 5
+    weeklySetting.clock_time = result.clock_time || '00:00'
+    weeklySettingDesc.value = result.description || ''
+  } catch { /* 读取失败保持默认值，不影响其它功能 */ }
+}
+function openWeeklySetting() {
+  loadWeeklySetting()
+  weeklySettingVisible.value = true
+}
+async function saveWeeklySetting() {
+  weeklySettingBusy.value = true
+  try {
+    const result = await api<{ description: string }>('/api/weekly-setting', {
+      method: 'PUT',
+      body: JSON.stringify({ weekday: weeklySetting.weekday, clock_time: weeklySetting.clock_time }),
+    })
+    weeklySettingDesc.value = result.description || `${weekdayText(weeklySetting.weekday)} ${weeklySetting.clock_time} 起算`
+    ElMessage.success(`已保存：${weeklySettingDesc.value}`)
+    weeklySettingVisible.value = false
+    // 边界变了，重新拉取当前学期的周列表与当前周数据
+    if (dailyManagementSemester.value) await openDailyManagementSemester(dailyManagementSemester.value)
+    if (dailySummaryVisible.value) await openDailySummary()
+  } catch (error: any) { ElMessage.error(error.message) }
+  finally { weeklySettingBusy.value = false }
+}
 
 type WeekRecords = { single: { id: string; submit_date: string; date: string; student_name: string; content: string; score: number; include_weekly: boolean; student_ids: string[]; student_names: string; template_saved: boolean }[]; multi: { id: string; submit_date: string; date: string; dorm_name: string; content: string; score: number; template_saved: boolean; subs: { sub_id: string; content: string; student_ids: string[]; student_names: string }[] }[] }
 const weekRecords = ref<WeekRecords>({ single: [], multi: [] })
@@ -846,31 +958,8 @@ async function batchExportWeekAppeals() {
   }
   weekBatchExportBusy.value = true
   try {
-    const response = await fetch('/api/appeal/batch-export', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json', ...csrfHeaders() },
-      body: JSON.stringify({ single, multi })
-    })
-    if (!response.ok) {
-      const text = await response.text()
-      let message = text
-      try { message = JSON.parse(text).error || text } catch {}
-      throw new Error(message || `批量导出失败 (${response.status})`)
-    }
-    const blob = await response.blob()
-    const objectURL = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = objectURL
-    link.download = '申诉汇总.zip'
-    link.click()
-    URL.revokeObjectURL(objectURL)
-    const skipped = Number(response.headers.get('X-Appeal-Skipped') || 0)
-    if (skipped > 0) {
-      ElMessage.warning(`批量导出完成，但有 ${skipped} 条未导出（原因见压缩包内「导出失败记录.txt」）`)
-    } else {
-      ElMessage.success('批量导出已完成')
-    }
+    await downloadAppealZipFromJob({ single, multi })
+    ElMessage.success('批量导出已完成')
   } catch (error: any) {
     ElMessage.error(error.message || '批量导出失败')
   } finally {
@@ -932,23 +1021,43 @@ const appealSchoolPhotoHint = computed(() => {
   if (appealDdPhotos.value.length === 0) missing.push('扣分照片')
   return `校督申诉导出前请补齐：${missing.join('、')}`
 })
+// 浏览器（Chrome/Edge）不能直接渲染 HEIC，缩略图位置改显示占位块，文件名与下载照常
+function isHeicPhoto(filename: string) {
+  return /\.hei[cf]$/i.test(filename)
+}
 function appealPhotoUrl(filename: string) {
   return `/api/appeal/photo?key=${encodeURIComponent(appealKey.value)}&filename=${encodeURIComponent(filename)}`
 }
+// 下载用同一个接口，多带 download=1 与一个可读的 name（服务端会做白名单清洗）
+function appealPhotoDownloadUrl(filename: string, index: number) {
+  const record = appealRecord.value as any
+  const date = record && record.date ? String(record.date).slice(0, 10) : ''
+  const content = record && record.content ? String(record.content) : ''
+  const base = [date, content, String(index + 1)].filter(Boolean).join('-')
+  return `${appealPhotoUrl(filename)}&download=1&name=${encodeURIComponent(base)}`
+}
+function downloadAppealPhoto(filename: string, index: number) {
+  const link = document.createElement('a')
+  link.href = appealPhotoDownloadUrl(filename, index)
+  link.rel = 'noopener'
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+}
 async function uploadAppealPhoto(type: string) {
-  const input = document.createElement('input'); input.type = 'file'; input.accept = '.jpg,.jpeg,.png,.webp'
+  const input = document.createElement('input'); input.type = 'file'; input.accept = '.jpg,.jpeg,.png,.webp,.heic,.heif'
   input.onchange = async () => {
     if (!input.files || !input.files[0]) return
     const form = new FormData(); form.append('photo', input.files[0])
     try {
       const res = await fetch(`/api/appeal/upload-photo?key=${encodeURIComponent(appealKey.value)}&type=${type}`, { method: 'POST', body: form, credentials: 'same-origin', headers: csrfHeaders() })
       const data = await res.json()
-      if (!data.ok) { ElMessage.error(data.error); return }
+      if (!data.ok) { ElMessage.error(data.error || '上传失败'); return }
       ElMessage.success('上传成功')
       if (type === 'screen') appealScreenPhotos.value = [...appealScreenPhotos.value, data.filename]
       else if (type === 'dd') appealDdPhotos.value = [...appealDdPhotos.value, data.filename]
       else appealAppealPhotos.value = [...appealAppealPhotos.value, data.filename]
-    } catch (e: any) { ElMessage.error('上传失败') }
+    } catch (e: any) { ElMessage.error(e?.message || '上传失败') }
   }
   input.click()
 }
@@ -961,30 +1070,100 @@ async function deleteAppealPhoto(filename: string, type: string) {
     ElMessage.success('已删除')
   } catch (e: any) { ElMessage.error(e.message) }
 }
+// ── 申诉导出进度（后台任务 + 轮询）──────────────────────────────────────────
+const appealJobVisible = ref(false)
+const appealJobPercent = ref(0)      // 平滑动画用的显示值
+const appealJobTarget = ref(0)       // 服务端返回的真实进度
+const appealJobStep = ref('')
+let appealJobTimer: number | null = null
+function stopAppealJobProgress() {
+  if (appealJobTimer !== null) { window.clearInterval(appealJobTimer); appealJobTimer = null }
+}
+// 进度条平滑：每 80ms 朝目标值靠近，避免轮询造成的跳变
+function startAppealJobProgress() {
+  stopAppealJobProgress()
+  appealJobVisible.value = true
+  appealJobPercent.value = 0
+  appealJobTarget.value = 0
+  appealJobTimer = window.setInterval(() => {
+    const target = appealJobTarget.value
+    const current = appealJobPercent.value
+    if (current >= target) return
+    const next = current + Math.max(0.4, (target - current) * 0.18)
+    appealJobPercent.value = Math.min(target, Math.round(next * 10) / 10)
+  }, 80)
+}
+async function downloadAppealZipFromJob(body: Record<string, unknown>) {
+  const created = await api<{ job_id: string; total: number }>('/api/appeal/export-job', { method: 'POST', body: JSON.stringify(body) })
+  const jobID = created.job_id
+  startAppealJobProgress()
+  appealJobStep.value = `准备导出（共 ${created.total} 条）…`
+  let finalStatus = ''
+  let finalMessage = ''
+  let skippedImages: string[] = []
+  for (let attempt = 0; attempt < 3600; attempt++) {
+    await new Promise(r => setTimeout(r, 500))
+    let status: any
+    try {
+      status = await api<any>(`/api/appeal/export-job/${encodeURIComponent(jobID)}`, { cache: 'no-store' })
+    } catch (error: any) {
+      stopAppealJobProgress(); appealJobVisible.value = false
+      throw error
+    }
+    appealJobTarget.value = Math.max(appealJobTarget.value, Number(status.percent) || 0)
+    if (status.step) appealJobStep.value = status.step
+    if (status.status === 'done' || status.status === 'error') {
+      finalStatus = status.status
+      finalMessage = status.message || ''
+      skippedImages = Array.isArray(status.images) ? status.images : []
+      break
+    }
+  }
+  appealJobTarget.value = 100
+  await new Promise(r => setTimeout(r, 320))
+  stopAppealJobProgress()
+  appealJobVisible.value = false
+  if (finalStatus !== 'done') {
+    throw new Error(finalMessage || '导出失败')
+  }
+  const response = await fetch(`/api/appeal/export-job/${encodeURIComponent(jobID)}/download`, { credentials: 'same-origin' })
+  if (!response.ok) {
+    let message = '下载失败'
+    try { message = (await response.json()).error || message } catch {}
+    throw new Error(message)
+  }
+  const blob = await response.blob()
+  const cd = response.headers.get('content-disposition') || ''
+  const name = cd.match(/filename\*=UTF-8''([^;]+)/)?.[1]
+    ? decodeURIComponent(RegExp.$1)
+    : (cd.match(/filename="?([^";]+)"?/)?.[1] || '申诉导出.zip')
+  const objectURL = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = objectURL
+  link.download = name
+  link.click()
+  URL.revokeObjectURL(objectURL)
+  if (skippedImages.length) {
+    ElMessage.warning(`有 ${skippedImages.length} 张图片 Word 无法嵌入，已跳过：${skippedImages.join('、')}（压缩包的「证据」目录里仍包含这些图片）`)
+  }
+}
+
+// Word 打不开的照片（例如没装 HEIF 扩展时的 HEIC）会被跳过，只提示、不算失败：
+// 这些图片仍然在压缩包的「证据」目录里。
+function notifySkippedImages(response: Response) {
+  const raw = response.headers.get('X-Appeal-Skipped-Images')
+  if (!raw) return
+  let names: string[] = []
+  try { names = decodeURIComponent(raw).split(',').map(s => s.trim()).filter(Boolean) } catch { return }
+  if (!names.length) return
+  ElMessage.warning(`有 ${names.length} 张图片 Word 无法嵌入，已跳过：${names.join('、')}（压缩包的「证据」目录里仍包含这些图片）`)
+}
 async function exportAppealZip() {
   if (!appealRecord.value || appealExporting.value) return
   appealExporting.value = true
   try {
     await saveAppealConfig()
-    const params = new URLSearchParams({ id: appealRecord.value.id })
-    const response = await fetch('/api/appeal/export-zip?' + params.toString(), { credentials: 'same-origin' })
-    if (!response.ok) {
-      const text = await response.text()
-      let message = text
-      try { message = JSON.parse(text).error || text } catch {}
-      throw new Error(message || '导出失败')
-    }
-    const blob = await response.blob()
-    const cd = response.headers.get('content-disposition') || ''
-    const name = cd.match(/filename\*=UTF-8''([^;]+)/)?.[1]
-      ? decodeURIComponent(RegExp.$1)
-      : (cd.match(/filename="?([^\";]+)"?/)?.[1] || 'appeal.zip')
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = name
-    link.click()
-    URL.revokeObjectURL(url)
+    await downloadAppealZipFromJob({ id: appealRecord.value.id })
   } catch (error: any) {
     ElMessage.error(error?.message || '导出失败')
   } finally {
@@ -995,6 +1174,7 @@ function toggleWeekRecords() {
   showWeekRecords.value = !showWeekRecords.value
   if (showWeekRecords.value) loadWeekRecords()
   else clearWeekBatchSelection()
+  syncDailyManagementURL()
 }
 async function openDailyWeekExport() {
   if (!dailyManagementSemester.value || selectedDailyWeek.value === null) return
@@ -1310,15 +1490,16 @@ async function submitEditRecognition() {
   } catch (error: any) { ElMessage.error(error.message) }
   finally { deductionBusy.value = false }
 }
-function startEditDeduction(r: { id: string; submit_date: string; student_name: string; content: string; score: string | number; include_weekly: boolean }) {
+function startEditDeduction(r: { id: string; submit_date: string; student_name: string; content: string; score: string | number; include_weekly: boolean; source_uuid?: string }) {
   const include = r.include_weekly !== false
-  editingDeduction.value = { id: r.id, submit_date: r.submit_date, student_name: r.student_name, content: r.content, score: String(r.score ?? ''), include_weekly: include }
+  editingDeduction.value = { id: r.id, submit_date: r.submit_date, student_name: r.student_name, content: r.content, score: String(r.score ?? ''), include_weekly: include, source_uuid: r.source_uuid || '' }
   deductionEditForm.id = r.id
   deductionEditForm.submit_date = r.submit_date
   deductionEditForm.student_name = r.student_name
   deductionEditForm.content = r.content
   deductionEditForm.score = String(r.score ?? '')
   deductionEditForm.include_weekly = include
+  deductionEditForm.source_uuid = r.source_uuid || ''
 }
 function cancelEditDeduction() {
   editingDeduction.value = null
@@ -1328,6 +1509,7 @@ function cancelEditDeduction() {
   deductionEditForm.content = ''
   deductionEditForm.score = ''
   deductionEditForm.include_weekly = true
+  deductionEditForm.source_uuid = ''
 }
 async function submitEditDeduction() {
   if (!editingDeduction.value) return
@@ -1455,8 +1637,8 @@ async function loadMultiDeductions() {
   catch (error: any) { ElMessage.error(error.message) }
   finally { multiDeductionBusy.value = false }
 }
-function startEditMultiDeduction(record: MultiDeduction) { editingMultiDeduction.value = record; multiDeductionForm.submit_date = record.submit_date; multiDeductionForm.dorm_name = record.dorm_name; multiDeductionForm.content = record.content; multiDeductionForm.score = record.score }
-function cancelEditMultiDeduction() { editingMultiDeduction.value = null }
+function startEditMultiDeduction(record: MultiDeduction) { editingMultiDeduction.value = record; multiDeductionForm.submit_date = record.submit_date; multiDeductionForm.dorm_name = record.dorm_name; multiDeductionForm.content = record.content; multiDeductionForm.score = record.score; multiDeductionForm.school_supervision = record.school_supervision !== false; multiDeductionForm.source_uuid = record.source_uuid || '' }
+function cancelEditMultiDeduction() { editingMultiDeduction.value = null; multiDeductionForm.source_uuid = '' }
 async function submitEditMultiDeduction() { if (!editingMultiDeduction.value) return; multiDeductionBusy.value = true; try { await api(`/api/multi-deductions/${editingMultiDeduction.value.id}`, { method: 'PUT', body: JSON.stringify(multiDeductionForm) }); cancelEditMultiDeduction(); await loadMultiDeductions(); await refreshWeekViewIfOpen(); ElMessage.success('记录已更新') } catch (error: any) { ElMessage.error(error.message) } finally { multiDeductionBusy.value = false } }
 function onMultiDeductionSelectionChange(records: MultiDeduction[]) { selectedMultiDeductionIDs.value = records.map((record) => record.id) }
 function openMultiBatchDelete() { multiBatchDeleteSelection.value = []; multiBatchDeleteVisible.value = true }
@@ -1470,6 +1652,7 @@ function openCreateMultiDeduction() {
   multiDeductionCreateForm.dorm_name = ''
   multiDeductionCreateForm.content = ''
   multiDeductionCreateForm.score = 0
+  multiDeductionCreateForm.school_supervision = true
   multiDeductionCreateVisible.value = true
 }
 async function submitCreateMultiDeduction() {
@@ -1484,7 +1667,8 @@ async function submitCreateMultiDeduction() {
         submit_date: `${multiDeductionCreateForm.date} 00:00:00`,
         dorm_name: multiDeductionCreateForm.dorm_name,
         content: multiDeductionCreateForm.content,
-        score: Number(multiDeductionCreateForm.score || 0)
+        score: Number(multiDeductionCreateForm.score || 0),
+        school_supervision: multiDeductionCreateForm.school_supervision
       })
     })
     ElMessage.success('记录已添加')
@@ -1595,8 +1779,10 @@ async function deleteMultiSubrecord(subrecord: MultiSubrecord) {
               <ElFormItem v-if="appealIsSchool" label="扣分项目截图">
                 <div class="appeal-photo-grid">
                   <div v-for="(p,i) in appealScreenPhotos" :key="p" class="appeal-photo-card">
-                    <ElImage :src="appealPhotoUrl(p)" fit="cover" :preview-src-list="appealScreenPhotos.map(appealPhotoUrl)" :initial-index="i" preview-teleported class="appeal-photo-thumb" />
+                    <ElImage v-if="!isHeicPhoto(p)" :src="appealPhotoUrl(p)" fit="cover" :preview-src-list="appealScreenPhotos.map(appealPhotoUrl)" :initial-index="i" preview-teleported class="appeal-photo-thumb" />
+                    <div v-else class="appeal-photo-thumb appeal-photo-heic">HEIC</div>
                     <div class="appeal-photo-name" :title="p">{{ p }}</div>
+                    <div class="appeal-photo-actions"><ElButton text type="primary" size="small" @click="downloadAppealPhoto(p, i)">下载</ElButton></div>
                     <ElButton text type="danger" size="small" class="appeal-photo-del" @click="deleteAppealPhoto(p, 'screen')">×</ElButton>
                   </div>
                 </div>
@@ -1605,8 +1791,10 @@ async function deleteMultiSubrecord(subrecord: MultiSubrecord) {
               <ElFormItem :label="appealIsSchool ? '扣分照片' : '大督扣分照片'">
                 <div class="appeal-photo-grid">
                   <div v-for="(p,i) in appealDdPhotos" :key="p" class="appeal-photo-card">
-                    <ElImage :src="appealPhotoUrl(p)" fit="cover" :preview-src-list="appealDdPhotos.map(appealPhotoUrl)" :initial-index="i" preview-teleported class="appeal-photo-thumb" />
+                    <ElImage v-if="!isHeicPhoto(p)" :src="appealPhotoUrl(p)" fit="cover" :preview-src-list="appealDdPhotos.map(appealPhotoUrl)" :initial-index="i" preview-teleported class="appeal-photo-thumb" />
+                    <div v-else class="appeal-photo-thumb appeal-photo-heic">HEIC</div>
                     <div class="appeal-photo-name" :title="p">{{ p }}</div>
+                    <div class="appeal-photo-actions"><ElButton text type="primary" size="small" @click="downloadAppealPhoto(p, i)">下载</ElButton></div>
                     <ElButton text type="danger" size="small" class="appeal-photo-del" @click="deleteAppealPhoto(p, 'dd')">×</ElButton>
                   </div>
                 </div>
@@ -1615,8 +1803,10 @@ async function deleteMultiSubrecord(subrecord: MultiSubrecord) {
               <ElFormItem :label="appealIsSchool ? '证据照片' : '申诉照片'">
                 <div class="appeal-photo-grid">
                   <div v-for="(p,i) in appealAppealPhotos" :key="p" class="appeal-photo-card">
-                    <ElImage :src="appealPhotoUrl(p)" fit="cover" :preview-src-list="appealAppealPhotos.map(appealPhotoUrl)" :initial-index="i" preview-teleported class="appeal-photo-thumb" />
+                    <ElImage v-if="!isHeicPhoto(p)" :src="appealPhotoUrl(p)" fit="cover" :preview-src-list="appealAppealPhotos.map(appealPhotoUrl)" :initial-index="i" preview-teleported class="appeal-photo-thumb" />
+                    <div v-else class="appeal-photo-thumb appeal-photo-heic">HEIC</div>
                     <div class="appeal-photo-name" :title="p">{{ p }}</div>
+                    <div class="appeal-photo-actions"><ElButton text type="primary" size="small" @click="downloadAppealPhoto(p, i)">下载</ElButton></div>
                     <ElButton text type="danger" size="small" class="appeal-photo-del" @click="deleteAppealPhoto(p, 'appeal')">×</ElButton>
                   </div>
                 </div>
@@ -1672,13 +1862,16 @@ async function deleteMultiSubrecord(subrecord: MultiSubrecord) {
             <ElFormItem label="是否计入区队周扣分">
               <ElSwitch v-model="deductionEditForm.include_weekly" active-text="是" inactive-text="否" />
             </ElFormItem>
+            <ElFormItem label="UUID">
+              <ElInput v-model="deductionEditForm.source_uuid" placeholder="新系统记录 UUID，可为空" />
+            </ElFormItem>
             <div style="display:flex;gap:10px;justify-content:flex-end;">
               <ElButton @click="cancelEditDeduction">取消</ElButton>
               <ElButton type="primary" native-type="submit" :loading="deductionBusy">保存</ElButton>
             </div>
           </ElForm>
         </ElDialog>
-        <ElDialog :model-value="!!editingMultiDeduction" title="编辑寝室整体差记录" width="500px" @close="cancelEditMultiDeduction"><ElForm label-position="top" @submit.prevent="submitEditMultiDeduction"><ElFormItem label="日期"><ElInput v-model="multiDeductionForm.submit_date" disabled /></ElFormItem><ElFormItem label="寝室名称"><ElInput v-model="multiDeductionForm.dorm_name" /></ElFormItem><ElFormItem label="扣分项目"><ElInput v-model="multiDeductionForm.content" /></ElFormItem><ElFormItem label="分数"><ElInputNumber v-model="multiDeductionForm.score" :min="0" style="width:100%" /></ElFormItem><div style="display:flex;gap:10px;justify-content:flex-end"><ElButton @click="cancelEditMultiDeduction">取消</ElButton><ElButton type="primary" native-type="submit" :loading="multiDeductionBusy">保存</ElButton></div></ElForm></ElDialog>
+        <ElDialog :model-value="!!editingMultiDeduction" title="编辑寝室整体差记录" width="500px" @close="cancelEditMultiDeduction"><ElForm label-position="top" @submit.prevent="submitEditMultiDeduction"><ElFormItem label="日期"><ElInput v-model="multiDeductionForm.submit_date" disabled /></ElFormItem><ElFormItem label="寝室名称"><ElInput v-model="multiDeductionForm.dorm_name" /></ElFormItem><ElFormItem label="扣分项目"><ElInput v-model="multiDeductionForm.content" /></ElFormItem><ElFormItem label="分数"><ElInputNumber v-model="multiDeductionForm.score" :min="0" style="width:100%" /></ElFormItem><ElFormItem label="UUID"><ElInput v-model="multiDeductionForm.source_uuid" placeholder="新系统记录 UUID，可为空" /></ElFormItem><div style="display:flex;gap:10px;justify-content:flex-end"><ElButton @click="cancelEditMultiDeduction">取消</ElButton><ElButton type="primary" native-type="submit" :loading="multiDeductionBusy">保存</ElButton></div></ElForm></ElDialog>
         <ElDialog :model-value="!!managingSubrecords" title="子项管理" width="760px" @close="managingSubrecords = null">
           <ElForm label-position="top" @submit.prevent="saveMultiSubrecord">
             <ElFormItem label="日期"><ElInput :model-value="managingSubrecords?.submit_date || ''" readonly /></ElFormItem>
@@ -1689,7 +1882,13 @@ async function deleteMultiSubrecord(subrecord: MultiSubrecord) {
           </ElForm>
           <ElTable :data="multiSubrecords" border stripe style="width:100%;margin-top:20px"><ElTableColumn prop="content" label="子项内容" min-width="200" /><ElTableColumn prop="student_names" label="负责同学" min-width="180" /><ElTableColumn label="操作" width="130"><template #default="{ row }"><ElButton type="primary" text @click="editMultiSubrecord(row)">编辑</ElButton><ElButton type="danger" text @click="deleteMultiSubrecord(row)">删除</ElButton></template></ElTableColumn></ElTable>
         </ElDialog>
-        <section v-if="page === 'workspace'" class="page-content workspace-page" v-loading="workspaceBusy">
+        <!-- 申诉导出进度：后台任务 + 进度条（所有页面共用，必须在 v-if 链之前） -->
+        <ElDialog v-model="appealJobVisible" title="正在导出" width="420px" :close-on-click-modal="false" :close-on-press-escape="false" :show-close="false">
+          <div style="padding:6px 2px 2px">
+            <ElProgress :percentage="Math.round(appealJobPercent)" :stroke-width="14" striped striped-flow :duration="18" :format="(p: number) => p + '%'" />
+            <div style="margin-top:12px;font-size:13px;color:#606266">{{ appealJobStep || '准备中…' }}</div>
+          </div>
+        </ElDialog>        <section v-if="page === 'workspace'" class="page-content workspace-page" v-loading="workspaceBusy">
           <div class="workspace-heading"><div><h1>纪检工作台</h1><p>扣分记录与认定情况概览</p></div></div>
           <div class="workspace-stat-grid">
             <button class="workspace-stat-card workspace-card-button stat-blue" @click="openSquadDialog()"><span class="workspace-stat-label">区队</span><strong>{{ squadName || '未设置' }}</strong><small>点击修改区队名称</small></button>
@@ -1725,7 +1924,7 @@ async function deleteMultiSubrecord(subrecord: MultiSubrecord) {
           <div class="daily-semester-grid"><article v-for="robot in reportRobots" :key="robot.robot_name" class="daily-semester-card"><span>钉钉机器人</span><strong>{{ robot.robot_name }}</strong><small>{{ robot.set_status ? '已启用' : '已禁用' }}</small></article></div>
           <section class="workspace-record-section" style="margin-top:24px"><div style="display:flex;align-items:center;gap:10px;margin-bottom:10px"><h3 style="margin:0">播报日志</h3><div style="flex:1"></div><ElButton type="danger" plain :disabled="dailyReportBusy" @click="clearReportLogs">清空日志</ElButton></div><ElTable :data="reportLogs" border stripe max-height="360"><ElTableColumn prop="op_time" label="操作时间" width="190" /><ElTableColumn prop="robot_name" label="机器人名称" width="160" /><ElTableColumn prop="op_status" label="播报状态" width="140" /><ElTableColumn prop="fetch_content" label="播报内容" min-width="360" show-overflow-tooltip /><ElTableColumn label="操作" width="170" fixed="right"><template #default="{ row }"><ElButton type="primary" text @click="exportReportLog(row)">导出记录</ElButton><ElButton type="danger" text @click="deleteReportLog(row)">删除</ElButton></template></ElTableColumn></ElTable></section>
           <ElDialog v-model="reportDateVisible" title="选择日期播报" width="420px"><ElForm label-position="top"><ElFormItem label="播报日期"><ElDatePicker v-model="selectedReportDate" type="date" value-format="YYYY-MM-DD" placeholder="请选择日期" style="width:100%" /></ElFormItem></ElForm><template #footer><ElButton @click="reportDateVisible=false">取消</ElButton><ElButton type="primary" :loading="dailyReportBusy" @click="runDailyReportForDate">确认播报</ElButton></template></ElDialog>
-          <ElDialog v-model="reportConfigVisible" title="播报配置" width="600px"><ElForm label-position="top"><ElFormItem label="全局状态"><ElSwitch v-model="reportConfig.set_status" :active-value="1" :inactive-value="0" active-text="全局启用" inactive-text="全局禁用" /></ElFormItem><ElFormItem label="数据来源系统"><ElSelect v-model="reportConfig.system_type" style="width:100%"><ElOption :label="'素拓系统'" :value="0" /><ElOption :label="'信网学院督察分队警务化管理系统'" :value="1" /></ElSelect></ElFormItem><ElFormItem label="VPN 登录地址"><ElInput v-model="reportConfig.vpn_login_url" /></ElFormItem><ElFormItem label="VPN 用户名"><ElInput v-model="reportConfig.username_vpn" /></ElFormItem><ElFormItem label="VPN 密码"><ElInput v-model="reportConfig.password_vpn" show-password /></ElFormItem><ElFormItem label="内网警务化管理服务器地址"><ElInput v-model="reportConfig.vpn_police_style_server_url" /></ElFormItem><ElFormItem label="服务器用户名"><ElInput v-model="reportConfig.username_police_style_server" /></ElFormItem><ElFormItem label="服务器密码"><ElInput v-model="reportConfig.password_police_style_server" show-password /></ElFormItem><ElFormItem label="每日播报时间"><ElTimePicker v-model="reportConfig.fetch_time_everyday" format="HH:mm" value-format="HH:mm" /></ElFormItem><ElFormItem label="自动入库"><ElSwitch v-model="reportConfig.auto_import" :active-value="1" :inactive-value="0" active-text="开启" inactive-text="关闭" /><div style="font-size:0.75em;color:#909399;margin-top:4px">每次播报日志入库后，自动把当批违规记录导入常规扣分记录管理</div></ElFormItem></ElForm><template #footer><ElButton @click="reportConfigVisible=false">取消</ElButton><ElButton type="primary" @click="saveDailyReport();reportConfigVisible=false">保存</ElButton></template></ElDialog>
+          <ElDialog v-model="reportConfigVisible" title="播报配置" width="600px"><ElForm label-position="top"><ElFormItem label="全局状态"><ElSwitch v-model="reportConfig.set_status" :active-value="1" :inactive-value="0" active-text="全局启用" inactive-text="全局禁用" /></ElFormItem><ElFormItem label="数据来源系统"><ElSelect v-model="reportConfig.system_type" style="width:100%"><ElOption :label="'素拓系统'" :value="0" /><ElOption :label="'信网学院督察分队警务化管理系统'" :value="1" /></ElSelect></ElFormItem><ElFormItem label="VPN 登录地址"><ElInput v-model="reportConfig.vpn_login_url" /></ElFormItem><ElFormItem label="VPN 用户名"><ElInput v-model="reportConfig.username_vpn" /></ElFormItem><ElFormItem label="VPN 密码"><ElInput v-model="reportConfig.password_vpn" show-password /></ElFormItem><ElFormItem label="内网警务化管理服务器地址"><ElInput v-model="reportConfig.vpn_police_style_server_url" /></ElFormItem><ElFormItem label="服务器用户名"><ElInput v-model="reportConfig.username_police_style_server" /></ElFormItem><ElFormItem label="服务器密码"><ElInput v-model="reportConfig.password_police_style_server" show-password /></ElFormItem><ElFormItem label="每日播报时间"><ElTimePicker v-model="reportConfig.fetch_time_everyday" format="HH:mm" value-format="HH:mm" /></ElFormItem><ElFormItem label="边界日播报时间"><ElTimePicker v-model="reportConfig.boundary_report_time" format="HH:mm" value-format="HH:mm" /></ElFormItem><ElFormItem label="自动入库"><ElSwitch v-model="reportConfig.auto_import" :active-value="1" :inactive-value="0" active-text="开启" inactive-text="关闭" /><div style="font-size:0.75em;color:#909399;margin-top:4px">开启后，抓取到的记录在播报前先落入常规扣分记录管理（新旧系统都适用）；关闭则只播报、不落库</div></ElFormItem><ElFormItem label="周报"><ElSwitch v-model="reportConfig.weekly_report_enabled" :active-value="1" :inactive-value="0" active-text="开启" inactive-text="关闭" /></ElFormItem></ElForm><template #footer><ElButton @click="reportConfigVisible=false">取消</ElButton><ElButton type="primary" @click="saveDailyReport();reportConfigVisible=false">保存</ElButton></template></ElDialog>
           <ElDialog v-model="robotVisible" title="钉钉机器人管理" width="980px" @close="editingRobot=null"><ElForm inline><ElFormItem label="机器人名称"><ElInput v-model="robotForm.robot_name" /></ElFormItem><ElFormItem label="机器人地址"><ElInput v-model="robotForm.dingtalk_webbook_url" /></ElFormItem><ElFormItem label="加签密钥"><ElInput v-model="robotForm.dingtalk_webbook_password" show-password /></ElFormItem><ElFormItem><ElButton type="primary" @click="saveRobot">新增机器人</ElButton></ElFormItem></ElForm><ElTable :data="reportRobots" border stripe><ElTableColumn prop="robot_name" label="机器人名称" width="160" /><ElTableColumn label="机器人地址" min-width="300"><template #default="{ row }"><ElInput v-if="editingRobot && editingRobot.robot_name===row.robot_name" v-model="editingRobot.dingtalk_webbook_url" /><span v-else>{{ maskRobotValue(row.dingtalk_webbook_url) }}</span></template></ElTableColumn><ElTableColumn label="加签密钥" min-width="180"><template #default="{ row }"><ElInput v-if="editingRobot && editingRobot.robot_name===row.robot_name" v-model="editingRobot.dingtalk_webbook_password" type="password" /><span v-else>{{ maskRobotValue(row.dingtalk_webbook_password, true) }}</span></template></ElTableColumn><ElTableColumn label="启用" width="90"><template #default="{ row }"><ElSwitch v-model="row.set_status" :active-value="1" :inactive-value="0" @change="toggleRobot(row)" /></template></ElTableColumn><ElTableColumn label="操作" width="140"><template #default="{ row }"><ElButton type="primary" text @click.stop="editingRobot && editingRobot.robot_name===row.robot_name ? saveEditingRobot() : editRobot(row)">{{ editingRobot && editingRobot.robot_name===row.robot_name ? '保存' : '编辑' }}</ElButton><ElButton type="danger" text @click.stop="deleteRobot(row)">删除</ElButton></template></ElTableColumn></ElTable></ElDialog>
         </section>
         <section v-else-if="page === 'report-events'" class="page-content art-card report-events-page-content">
@@ -1820,13 +2019,34 @@ async function deleteMultiSubrecord(subrecord: MultiSubrecord) {
           <ElButton type="primary" size="large" :loading="monthlyExporting" :disabled="monthlyExporting" @click="exportMonthlySummary()">{{ monthlyExporting ? '正在生成...' : '导出月表' }}</ElButton>
         </section>
         <section v-else-if="page === 'daily-management'" class="page-content daily-management-page">
+          <ElDialog v-model="weeklySettingVisible" title="每周管理设置" width="480px">
+            <ElForm label-position="top">
+              <ElFormItem label="每周统计边界">
+                <div style="display:flex;gap:10px;width:100%">
+                  <ElSelect v-model="weeklySetting.weekday" style="flex:1">
+                    <ElOption v-for="option in WEEKDAY_OPTIONS" :key="option.value" :label="option.label" :value="option.value" />
+                  </ElSelect>
+                  <ElTimePicker v-model="weeklySetting.clock_time" format="HH:mm" value-format="HH:mm" placeholder="时刻" style="width:150px" />
+                </div>
+              </ElFormItem>
+            </ElForm>
+            <template #footer><ElButton @click="weeklySettingVisible=false">取消</ElButton><ElButton type="primary" :loading="weeklySettingBusy" @click="saveWeeklySetting()">保存</ElButton></template>
+          </ElDialog>
+          <ElDialog v-model="dailyPhotosVisible" title="每日照片导出" width="440px">
+            <ElForm label-position="top">
+              <ElFormItem label="选择日期">
+                <ElDatePicker v-model="dailyPhotosDate" type="date" value-format="YYYY-MM-DD" placeholder="选择日期" style="width:100%" />
+              </ElFormItem>
+            </ElForm>
+            <template #footer><ElButton @click="dailyPhotosVisible=false">取消</ElButton><ElButton type="primary" :loading="dailyPhotosBusy" @click="exportDailyPhotos()">导出</ElButton></template>
+          </ElDialog>
           <template v-if="!dailyManagementSemester">
-            <div class="workspace-heading"><div><h1>日常综合管理</h1><p>选择学期进入对应的日常管理内容</p></div></div>
+            <div class="semester-toolbar"><div><h2 class="semester-title">日常综合管理</h2><p class="daily-detail-date">选择学期进入对应的日常管理内容</p></div><div style="display:flex;gap:10px"><ElButton @click="openDailyPhotos">每日照片导出</ElButton><ElButton @click="openWeeklySetting">每周管理设置</ElButton></div></div>
             <div v-if="semesters.length" class="daily-semester-grid"><button v-for="semester in semesters" :key="semester.semester_name" class="daily-semester-card" @click="openDailyManagementSemester(semester)"><span>学期</span><strong>{{ semester.semester_name }}</strong><small>{{ semester.start_time }} 至 {{ semester.end_time }}</small></button></div>
             <div v-else class="daily-management-empty">暂无学期</div>
           </template>
           <template v-else>
-            <div class="semester-toolbar"><div><h2 class="semester-title">{{ dailyManagementSemester.semester_name }}</h2><p class="daily-detail-date">{{ dailyManagementSemester.start_time }} 至 {{ dailyManagementSemester.end_time }}</p></div><div style="display:flex;gap:10px"><ElButton v-if="showWeekRecords" type="success" :loading="weekBatchExportBusy" @click="batchExportWeekAppeals">批量导出</ElButton><ElButton @click="toggleWeekRecords">{{ showWeekRecords ? '返回周详情' : '本周扣分条目汇总' }}</ElButton><ElButton @click="dailySummaryVisible ? closeDailySummary() : openDailySummary()">{{ dailySummaryVisible ? '返回周详情' : '学期汇总' }}</ElButton><ElButton @click="dailySummaryVisible ? exportDailySummary() : openDailyWeekExport()">导出 XLSX</ElButton><ElButton @click="closeDailyManagementSemester">返回学期列表</ElButton></div></div>
+            <div class="semester-toolbar"><div><h2 class="semester-title">{{ dailyManagementSemester.semester_name }}</h2><p class="daily-detail-date">{{ dailyManagementSemester.start_time }} 至 {{ dailyManagementSemester.end_time }}</p></div><div style="display:flex;gap:10px"><ElButton @click="openDailyPhotos">每日照片导出</ElButton><ElButton @click="openWeeklySetting">每周管理设置</ElButton><ElButton v-if="showWeekRecords" type="success" :loading="weekBatchExportBusy" @click="batchExportWeekAppeals">批量导出</ElButton><ElButton :disabled="dailySummaryVisible" @click="toggleWeekRecords">{{ showWeekRecords ? '返回周详情' : '本周扣分条目汇总' }}</ElButton><ElButton :disabled="showWeekRecords" @click="dailySummaryVisible ? closeDailySummary() : openDailySummary()">{{ dailySummaryVisible ? '返回周详情' : '学期汇总' }}</ElButton><ElButton @click="dailySummaryVisible ? exportDailySummary() : openDailyWeekExport()">导出 XLSX</ElButton><ElButton @click="closeDailyManagementSemester">返回学期列表</ElButton></div></div>
             <div class="daily-management-detail" v-loading="dailyManagementBusy">
               <aside class="daily-week-list"><button v-for="week in dailyWeeks" :key="week.index" :class="{ active: selectedDailyWeek === week.index }" @click="selectDailyWeek(week.index)">第 {{ week.index + 1 }} 周<small>{{ week.start }} 至 {{ week.end }}</small></button></aside>
               <div v-if="showWeekRecords" class="daily-score-table-wrap" v-loading="weekRecordsBusy">
@@ -1932,22 +2152,20 @@ async function deleteMultiSubrecord(subrecord: MultiSubrecord) {
 
               <template v-if="editing && activeSemester === s.semester_name">
                 <ElForm label-position="top" @submit.prevent="saveSemester">
-                  <ElFormItem label="起始日期（周五）">
+                  <ElFormItem label="起始日期">
                     <ElDatePicker
                       :model-value="currentSemester?.start_time"
                       @update:model-value="onEditStartChange"
                       value-format="YYYY-MM-DD"
-                      placeholder="选择周五"
-                      :disabled-date="(d: Date) => d.getDay() !== 5"
+                      placeholder="选择起始日期"
                     />
                   </ElFormItem>
-                  <ElFormItem label="结束日期（仅可选周四）">
+                  <ElFormItem label="结束日期">
                     <ElDatePicker
                       :model-value="currentSemester?.end_time"
                       @update:model-value="(val: string) => { if (currentSemester) currentSemester.end_time = val }"
                       value-format="YYYY-MM-DD"
-                      placeholder="选择周四"
-                      :disabled-date="(d: Date) => d.getDay() !== 4"
+                      placeholder="选择结束日期"
                     />
                   </ElFormItem>
                   <div class="semester-actions">
@@ -1958,8 +2176,8 @@ async function deleteMultiSubrecord(subrecord: MultiSubrecord) {
               </template>
               <template v-else>
                 <div class="semester-info">
-                  <p><span class="label">起始日期（周五）：</span>{{ currentSemester?.start_time }}</p>
-                  <p><span class="label">结束日期（周四）：</span>{{ currentSemester?.end_time }}</p>
+                  <p><span class="label">起始日期：</span>{{ currentSemester?.start_time }}</p>
+                  <p><span class="label">结束日期：</span>{{ currentSemester?.end_time }}</p>
                 </div>
                 <div class="semester-actions">
                   <ElButton type="primary" @click="startEdit">编辑学期</ElButton>
@@ -1975,20 +2193,18 @@ async function deleteMultiSubrecord(subrecord: MultiSubrecord) {
               <ElFormItem label="学期名称">
                 <ElInput v-model="newSemester.semester_name" placeholder="如：2025秋" />
               </ElFormItem>
-              <ElFormItem label="起始日期（仅可选周五）">
+              <ElFormItem label="起始日期">
                 <ElDatePicker
                   v-model="newSemester.start_time"
                   value-format="YYYY-MM-DD"
-                  placeholder="选择周五"
-                  :disabled-date="(d: Date) => d.getDay() !== 5"
+                  placeholder="选择起始日期"
                 />
               </ElFormItem>
-              <ElFormItem label="结束日期（仅可选周四）">
+              <ElFormItem label="结束日期">
                 <ElDatePicker
                   v-model="newSemester.end_time"
                   value-format="YYYY-MM-DD"
-                  placeholder="选择周四"
-                  :disabled-date="(d: Date) => d.getDay() !== 4"
+                  placeholder="选择结束日期"
                 />
               </ElFormItem>
               <ElButton type="primary" :loading="busy" native-type="submit">创建学期</ElButton>
@@ -2130,6 +2346,12 @@ async function deleteMultiSubrecord(subrecord: MultiSubrecord) {
               </ElFormItem>
               <ElFormItem label="分数">
                 <ElInputNumber v-model="multiDeductionCreateForm.score" :min="0" :step="0.1" :precision="2" style="width:100%" />
+              </ElFormItem>
+              <ElFormItem label="来源">
+                <ElRadioGroup v-model="multiDeductionCreateForm.school_supervision">
+                  <ElRadio :value="true">校督扣分</ElRadio>
+                  <ElRadio :value="false">大队督察扣分</ElRadio>
+                </ElRadioGroup>
               </ElFormItem>
               <div style="display:flex;gap:10px;justify-content:flex-end;">
                 <ElButton @click="multiDeductionCreateVisible = false">取消</ElButton>

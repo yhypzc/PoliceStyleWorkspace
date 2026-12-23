@@ -39,20 +39,12 @@ func (a *App) PunishmentList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "周序号无效")
 		return
 	}
-	start, end, ok := semesterRange(*semester)
+	segment, _, _, ok := a.weekSegmentByIndex(*semester, weekIndex)
 	if !ok {
-		writeError(w, http.StatusBadRequest, "学期日期无效")
-		return
-	}
-	weekStart := start.AddDate(0, 0, weekIndex*7)
-	if !weekStart.Before(end) {
 		writeError(w, http.StatusBadRequest, "周序号超出学期范围")
 		return
 	}
-	weekEnd := weekStart.AddDate(0, 0, 7)
-	if weekEnd.After(end) {
-		weekEnd = end
-	}
+	weekStart, weekEnd := segment.Start, segment.End
 
 	entries, err := a.computePunishmentList(weekStart, weekEnd)
 	if err != nil {

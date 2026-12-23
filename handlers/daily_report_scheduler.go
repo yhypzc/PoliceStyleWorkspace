@@ -33,13 +33,18 @@ func (a *App) StartDailyReportScheduler() {
 		defer ticker.Stop()
 		for range ticker.C {
 			config, err := models.GetDailyReportConfig(a.DB)
-			if err != nil || config == nil || config.SetStatus == 0 || config.FetchTime == "" {
+			if err != nil || config == nil || config.SetStatus == 0 {
 				continue
 			}
 			now := time.Now()
 			today := now.Format("2006-01-02")
-			runKey := dailyReportRunKey(now, config.FetchTime)
-			if !dailyReportTimeInTriggerWindow(now, config.FetchTime) {
+			// 边界日走「边界日播报时间」，其余日子走每日播报时间
+			effectiveTime := a.dailyReportEffectiveTime(now, config)
+			if effectiveTime == "" {
+				continue
+			}
+			runKey := dailyReportRunKey(now, effectiveTime)
+			if !dailyReportTimeInTriggerWindow(now, effectiveTime) {
 				continue
 			}
 			claimed, err := models.ClaimDailyReportAutoRun(a.DB, runKey)
@@ -50,7 +55,7 @@ func (a *App) StartDailyReportScheduler() {
 			if !claimed {
 				continue
 			}
-			log.Printf("[每日播报] 到达设定时间 %s，开始自动播报日期 %s", config.FetchTime, today)
+			log.Printf("[每日播报] 到达设定时间 %s，开始自动播报日期 %s", effectiveTime, today)
 			if err := a.RunDailyReport(today); err != nil {
 				log.Printf("[每日播报] 自动播报失败: %v", err)
 			} else {
@@ -60,6 +65,20 @@ func (a *App) StartDailyReportScheduler() {
 	}()
 }
 
+// dailyReportEffectiveTime 返回某一天实际使用的播报时刻：
+// 「边界日」（每周统计边界所在的星期几）用「边界日播报时间」，其余日子用每日播报时间。
+// 边界日时间留空时沿用每日播报时间。
+func (a *App) dailyReportEffectiveTime(day time.Time, config *models.DailyReportConfig) string {
+	if config == nil {
+		return ""
+	}
+	if int(day.Weekday()) == a.loadWeekBoundary().Weekday {
+		if boundaryTime := strings.TrimSpace(config.BoundaryReportTime); boundaryTime != "" {
+			return boundaryTime
+		}
+	}
+	return strings.TrimSpace(config.FetchTime)
+}
 func dailyReportTimeReached(now time.Time, fetchTime string) bool {
 	_, reached := dailyReportScheduledTime(now, fetchTime)
 	return reached
@@ -118,6 +137,13 @@ func (a *App) runDailyReport(today string, requireEnabled bool) error {
 			log.Printf("[每日播报] 降级播报生成失败: %v", err)
 		}
 	}
+	// 先落库、再上报：入库只依赖抓取结果，和钉钉机器人是否配置/是否发送成功完全无关。
+	// 旧系统走「解析抓取原始数据 → 生成内存表格 → 导入常规扣分表」；
+	// 新系统在抓取阶段已经落过库（同样受 auto_import 开关控制），这里不再重复。
+	if config.SystemType == models.DailyReportSystemSutu {
+		a.autoImportDailyReportRecords(config, responseRaw)
+	}
+
 	var failures []string
 	sent := 0
 	opTime := time.Now().Format("2006-01-02 15:04:05")
@@ -155,20 +181,14 @@ func (a *App) runDailyReport(today string, requireEnabled bool) error {
 			failures = append(failures, robot.Name+": "+robotStatus+": "+robotContent)
 		}
 	}
-	if sent == 0 {
-		return fmt.Errorf("没有启用的钉钉机器人")
-	}
-
-	// 每日播报日志入库之后：若配置开启自动入库，把本批抓取记录导入常规扣分表。
-	// 新系统在抓取阶段就已经直接落库，不需要再走「导出制表 → 导入解析」这条老路。
-	if config.SystemType == models.DailyReportSystemSutu {
-		a.autoImportDailyReportRecords(config, responseRaw)
-	}
-
-	// 每周五发送周汇总。周汇总只读本地库，和本次抓取成功与否无关，
-	// 所以放在 failures 判断之前，内网挂了也不影响周报。
+	// 在「每周统计边界」所在的星期几发送周汇总（默认周五，见「每周管理设置」）。
+	// 注意：不是在边界时刻发，而是跟着**每日播报的播报时刻**发 —— 一周在当天的
+	// 边界时刻结束后，当晚的播报里顺带把这一周汇总出去。
+	// 周汇总只读本地库，和本次抓取、以及每日播报是否发送成功都无关，
+	// 所以放在「没有机器人发送成功就返回」之前。
 	reportDate, _ := parseReportDate(today)
-	if reportDate.Weekday() == time.Friday {
+	// 周报受「播报配置 → 周报」开关控制；关掉后照常发每日播报，只是不附带周报。
+	if config.WeeklyReportEnabled != 0 && int(reportDate.Weekday()) == a.loadWeekBoundary().Weekday {
 		weeklyContent, err := a.formatWeeklySummaryMarkdown(today)
 		if err != nil {
 			log.Printf("[每日播报] 周汇总生成失败: %v", err)
@@ -184,6 +204,10 @@ func (a *App) runDailyReport(today string, requireEnabled bool) error {
 				}
 			}
 		}
+	}
+
+	if sent == 0 {
+		return fmt.Errorf("没有启用的钉钉机器人")
 	}
 
 	if len(failures) > 0 {
@@ -304,10 +328,14 @@ type dailyReportRecord struct {
 }
 
 type dailyReportSemesterInfo struct {
-	SemesterName  string
-	WeekIndex     int
-	WeekStart     string
-	WeekEnd       string
+	SemesterName string
+	WeekIndex    int
+	WeekStart    string
+	WeekEnd      string
+	// WeekStartTime / WeekEndTime 是带时刻的精确边界（End 排他），
+	// 因为「每周统计边界」可以精确到几点，边界前后的记录属于不同周次。
+	WeekStartTime time.Time
+	WeekEndTime   time.Time
 	DutyDorm      string
 	DutyDormPhone string
 }
@@ -1073,10 +1101,12 @@ func (a *App) formatWeeklySummaryMarkdown(today string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if reportDate.Weekday() != time.Friday {
-		return "", fmt.Errorf("非周五，不发送周汇总")
+	boundary := a.loadWeekBoundary()
+	if int(reportDate.Weekday()) != boundary.Weekday {
+		return "", fmt.Errorf("今天不是统计边界日（每周%s），不发送周汇总", models.WeekdayText(boundary.Weekday))
 	}
-	// 周定义为周五→下周四，周五发送时汇总刚结束的上一周
+
+	// 汇总的是「在今天的边界时刻刚刚结束」的那一周
 	info, err := a.dailyReportPreviousWeekInfo(reportDate)
 	if err != nil {
 		return "", err
@@ -1084,24 +1114,18 @@ func (a *App) formatWeeklySummaryMarkdown(today string) (string, error) {
 	if info == nil {
 		return "", fmt.Errorf("没有可汇总的上一周（当前为学期第一周或不在学期范围内）")
 	}
-	weekStart, err := time.ParseInLocation("2006-01-02", info.WeekStart, time.Local)
-	if err != nil {
-		return "", err
+	// 用带时刻的真实边界：边界精确到时刻，边界前后的记录属于不同周次
+	weekStart, weekEnd := info.WeekStartTime, info.WeekEndTime
+	if weekStart.IsZero() || weekEnd.IsZero() {
+		return "", fmt.Errorf("周区间无效")
 	}
-	weekEnd, err := time.ParseInLocation("2006-01-02", info.WeekEnd, time.Local)
-	if err != nil {
-		return "", err
-	}
-	weekEnd = weekEnd.AddDate(0, 0, 1)
 
 	students, err := models.ListStudents(a.DB)
 	if err != nil {
 		return "", err
 	}
-	dates := make([]string, 0, 7)
-	for day := weekStart; day.Before(weekEnd); day = day.AddDate(0, 0, 1) {
-		dates = append(dates, day.Format("2006-01-02"))
-	}
+	weekDates := dailyWeekFromSegment(weekSegment{Start: weekStart, End: weekEnd}).Dates
+	dates := weekDates
 	byID := make(map[string]*dailyStudentRow, len(students))
 	for _, student := range students {
 		byID[student.ID] = &dailyStudentRow{ID: student.ID, Name: student.Name, Scores: make(map[string]float64)}
@@ -1360,33 +1384,42 @@ func (a *App) dailyReportSemesterInfo(day time.Time) (*dailyReportSemesterInfo, 
 	if err != nil {
 		return nil, err
 	}
+	boundary := a.loadWeekBoundary()
 	for _, semester := range semesters {
 		start, end, ok := semesterRange(semester)
 		if !ok || day.Before(start) || !day.Before(end) {
 			continue
 		}
-		weekIndex := int(day.Sub(start).Hours() / (24 * 7))
+		weekIndex := weekIndexAt(weekSegments(start, end, boundary), weekProbe(day, boundary))
+		if weekIndex < 0 {
+			continue
+		}
 		return a.buildDailyReportSemesterInfo(semester, weekIndex)
 	}
 	return nil, nil
 }
 
-// dailyReportPreviousWeekInfo 返回 day 所在周的上一周（周定义：周五→下周四）。
+// dailyReportPreviousWeekInfo 返回 day 所在周的上一周。
+// 周的定义由「每周统计边界」决定（默认每周五 00:00 起算）。
 // 周五发送周报时，上一周即前一天（周四）结束的那一周。
-// 学期结束边界（end 为排他边界，即最后一周周四的次日周五）也纳入匹配，
-// 以便学期最后一周在结束后的周五仍能发出周报。
+// 学期结束边界（end 为排他边界）也纳入匹配，以便学期最后一周在结束后的周五仍能发出周报。
 func (a *App) dailyReportPreviousWeekInfo(day time.Time) (*dailyReportSemesterInfo, error) {
 	semesters, err := models.ListSemesters(a.DB)
 	if err != nil {
 		return nil, err
 	}
+	boundary := a.loadWeekBoundary()
 	for _, semester := range semesters {
 		start, end, ok := semesterRange(semester)
 		if !ok || day.Before(start) || day.After(end) {
 			continue
 		}
-		weekIndex := int(day.Sub(start).Hours() / (24 * 7))
-		if weekIndex == 0 {
+		probe := weekProbe(day, boundary)
+		if !probe.Before(end) {
+			probe = end.Add(-time.Second)
+		}
+		weekIndex := weekIndexAt(weekSegments(start, end, boundary), probe)
+		if weekIndex <= 0 {
 			return nil, nil
 		}
 		return a.buildDailyReportSemesterInfo(semester, weekIndex-1)
@@ -1395,20 +1428,17 @@ func (a *App) dailyReportPreviousWeekInfo(day time.Time) (*dailyReportSemesterIn
 }
 
 func (a *App) buildDailyReportSemesterInfo(semester models.Semester, weekIndex int) (*dailyReportSemesterInfo, error) {
-	start, end, ok := semesterRange(semester)
+	segment, _, _, ok := a.weekSegmentByIndex(semester, weekIndex)
 	if !ok {
 		return nil, nil
 	}
-	weekStart := start.AddDate(0, 0, weekIndex*7)
-	weekEnd := weekStart.AddDate(0, 0, 7)
-	if weekEnd.After(end) {
-		weekEnd = end
-	}
 	info := &dailyReportSemesterInfo{
-		SemesterName: semester.Name,
-		WeekIndex:    weekIndex,
-		WeekStart:    weekStart.Format("2006-01-02"),
-		WeekEnd:      weekEnd.AddDate(0, 0, -1).Format("2006-01-02"),
+		SemesterName:  semester.Name,
+		WeekIndex:     weekIndex,
+		WeekStart:     segment.StartText(),
+		WeekEnd:       segment.EndText(),
+		WeekStartTime: segment.Start,
+		WeekEndTime:   segment.End,
 	}
 	dorms, err := models.ListDorms(a.DB)
 	if err != nil {

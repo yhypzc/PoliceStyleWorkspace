@@ -26,6 +26,7 @@ func (a *App) ListMultiDeductions(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "records": records})
 }
+
 // CreateMultiDeduction backs the 「添加项目」 dialog on the multi-deduction page:
 // 日期、寝室名称、扣分项目、分数.
 func (a *App) CreateMultiDeduction(w http.ResponseWriter, r *http.Request) {
@@ -164,7 +165,7 @@ func (a *App) ImportMultiDeductions(w http.ResponseWriter, r *http.Request) {
 		if score < 0 {
 			score = -score
 		}
-		_, err = models.CreateMultiDeductionRecord(a.DB, models.MultiDeductionRecord{SubmitDate: converted, DormName: name, Content: get(row, content), Score: score})
+		_, err = models.CreateMultiDeductionRecord(a.DB, models.MultiDeductionRecord{SubmitDate: converted, DormName: name, Content: get(row, content), Score: score, SchoolSupervision: true})
 		if err != nil {
 			errors = append(errors, fmt.Sprintf("第 %d 行: %s", i+2, err))
 			continue

@@ -15,6 +15,13 @@ type MultiDeductionRecord struct {
 	DormName   string  `json:"dorm_name"`
 	Content    string  `json:"content"`
 	Score      float64 `json:"score"`
+	// SchoolSupervision 标记这条记录的来源：
+	//   true  = 校督扣分（记录 ID 带 xd_ 前缀，历史数据都是这种）
+	//   false = 大队督察扣分（记录 ID 就是内容算出的 32 位 md5）
+	SchoolSupervision bool `json:"school_supervision"`
+	// SourceUUID 是新系统里这条记录的主键 UUID（用于和源系统记录对照/判重），
+	// 手动录入、xlsx 导入的记录为空。
+	SourceUUID string `json:"source_uuid"`
 }
 
 type MultiDeductionSubrecord struct {
@@ -27,7 +34,7 @@ type MultiDeductionSubrecord struct {
 
 func CreateMultiDeductionTables(db *sql.DB) error {
 	for _, statement := range []string{
-		`CREATE TABLE IF NOT EXISTS police_style_records_multi_subrecords (id CHAR(32) PRIMARY KEY, submit_date TEXT, dorm_name VARCHAR(255), content TEXT, score REAL DEFAULT 0.0)`,
+		`CREATE TABLE IF NOT EXISTS police_style_records_multi_subrecords (id CHAR(32) PRIMARY KEY, submit_date TEXT, dorm_name VARCHAR(255), content TEXT, score REAL DEFAULT 0.0, school_supervision INT DEFAULT 1)`,
 		`CREATE TABLE IF NOT EXISTS subrecords_for_police_style_records_multi_subrecords (id CHAR(32) PRIMARY KEY, belongs_to CHAR(32), content TEXT, FOREIGN KEY (belongs_to) REFERENCES police_style_records_multi_subrecords(id))`,
 		`CREATE TABLE IF NOT EXISTS ownership_multi_subrecords (subrecord_id CHAR(32), student_id CHAR(6), PRIMARY KEY (subrecord_id, student_id), FOREIGN KEY (student_id) REFERENCES students(id), FOREIGN KEY (subrecord_id) REFERENCES subrecords_for_police_style_records_multi_subrecords(id))`,
 	} {
@@ -35,11 +42,60 @@ func CreateMultiDeductionTables(db *sql.DB) error {
 			return err
 		}
 	}
+	return ensureMultiDeductionColumns(db)
+}
+
+// ensureMultiDeductionColumns 给老库补列：
+//   - school_supervision：默认 1（校督扣分），历史记录的 xd_ 前缀 ID 保持不变
+//   - source_uuid：新系统记录 UUID，可为空
+func ensureMultiDeductionColumns(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(police_style_records_multi_subrecords)`)
+	if err != nil {
+		return err
+	}
+	columns := map[string]bool{}
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		columns[name] = true
+	}
+	rows.Close()
+	if !columns["school_supervision"] {
+		if _, err := db.Exec(`ALTER TABLE police_style_records_multi_subrecords ADD COLUMN school_supervision INT DEFAULT 1`); err != nil {
+			return err
+		}
+	}
+	if !columns["source_uuid"] {
+		if _, err := db.Exec(`ALTER TABLE police_style_records_multi_subrecords ADD COLUMN source_uuid TEXT`); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
+// FindMultiDeductionIDBySourceUUID 按新系统记录 UUID 查本地寝室整体差记录 ID（判重用）。
+func FindMultiDeductionIDBySourceUUID(db *sql.DB, sourceUUID string) (string, bool, error) {
+	uuid := strings.TrimSpace(sourceUUID)
+	if uuid == "" {
+		return "", false, nil
+	}
+	var id string
+	err := db.QueryRow(`SELECT id FROM police_style_records_multi_subrecords WHERE source_uuid = ? LIMIT 1`, uuid).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return id, true, nil
+}
 func ListMultiDeductionRecords(db *sql.DB) ([]MultiDeductionRecord, error) {
-	rows, err := db.Query(`SELECT id, submit_date, dorm_name, content, score FROM police_style_records_multi_subrecords ORDER BY submit_date DESC, id DESC`)
+	rows, err := db.Query(`SELECT id, submit_date, dorm_name, content, score, COALESCE(school_supervision, 1), COALESCE(source_uuid, '') FROM police_style_records_multi_subrecords ORDER BY submit_date DESC, id DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("查询寝室整体差记录失败: %w", err)
 	}
@@ -47,9 +103,11 @@ func ListMultiDeductionRecords(db *sql.DB) ([]MultiDeductionRecord, error) {
 	records := make([]MultiDeductionRecord, 0)
 	for rows.Next() {
 		var r MultiDeductionRecord
-		if err := rows.Scan(&r.ID, &r.SubmitDate, &r.DormName, &r.Content, &r.Score); err != nil {
+		var schoolSupervision int
+		if err := rows.Scan(&r.ID, &r.SubmitDate, &r.DormName, &r.Content, &r.Score, &schoolSupervision, &r.SourceUUID); err != nil {
 			return nil, err
 		}
+		r.SchoolSupervision = schoolSupervision != 0
 		records = append(records, r)
 	}
 	return records, rows.Err()
@@ -61,7 +119,7 @@ func CreateMultiDeductionRecord(db *sql.DB, r MultiDeductionRecord) (*MultiDeduc
 		return nil, err
 	}
 	r.ID = multiRecordID(r)
-	if _, err := db.Exec(`INSERT INTO police_style_records_multi_subrecords (id, submit_date, dorm_name, content, score) VALUES (?, ?, ?, ?, ?)`, r.ID, r.SubmitDate, r.DormName, r.Content, r.Score); err != nil {
+	if _, err := db.Exec(`INSERT INTO police_style_records_multi_subrecords (id, submit_date, dorm_name, content, score, school_supervision, source_uuid) VALUES (?, ?, ?, ?, ?, ?, ?)`, r.ID, r.SubmitDate, r.DormName, r.Content, r.Score, boolToInt(r.SchoolSupervision), nullableSourceUUID(r.SourceUUID)); err != nil {
 		return nil, fmt.Errorf("创建寝室整体差记录失败: %w", err)
 	}
 	return &r, nil
@@ -85,7 +143,7 @@ func UpdateMultiDeductionRecord(db *sql.DB, id string, r MultiDeductionRecord) e
 		}
 		return err
 	}
-	result, err := db.Exec(`UPDATE police_style_records_multi_subrecords SET dorm_name=?,content=?,score=? WHERE id=?`, r.DormName, r.Content, r.Score, id)
+	result, err := db.Exec(`UPDATE police_style_records_multi_subrecords SET dorm_name=?,content=?,score=?,school_supervision=?,source_uuid=? WHERE id=?`, r.DormName, r.Content, r.Score, boolToInt(r.SchoolSupervision), nullableSourceUUID(r.SourceUUID), id)
 	if err != nil {
 		return err
 	}
@@ -211,7 +269,12 @@ func DeleteMultiDeductionSubrecord(db *sql.DB, id string) error {
 }
 func multiRecordID(r MultiDeductionRecord) string {
 	raw := fmt.Sprintf("%s\x1f%s\x1f%s\x1f%g", r.SubmitDate, r.DormName, r.Content, r.Score)
-	return "xd_" + fmt.Sprintf("%x", md5.Sum([]byte(raw)))[3:]
+	digest := fmt.Sprintf("%x", md5.Sum([]byte(raw)))
+	// 校督扣分沿用历史的 xd_ 前缀；大队督察扣分直接用完整 md5
+	if r.SchoolSupervision {
+		return "xd_" + digest[3:]
+	}
+	return digest
 }
 
 // MultiDeductionRecordID 暴露寝室整体差母项的 ID 计算方式，
@@ -222,4 +285,12 @@ func MultiDeductionRecordID(r MultiDeductionRecord) string {
 func multiSubrecordID(s MultiDeductionSubrecord) string {
 	raw := s.BelongsTo + "\x1f" + s.Content + "\x1f" + strings.Join(s.StudentIDs, ",")
 	return "xd_s_" + fmt.Sprintf("%x", md5.Sum([]byte(raw)))[5:]
+}
+
+// boolToInt 把布尔写成 0/1，用于 SQLite 整型列。
+func boolToInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
 }

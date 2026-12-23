@@ -38,6 +38,11 @@ type DailyReportConfig struct {
 	//   0 = 素拓系统（旧的警务化管理页面，走原来的抓取流程）
 	//   1 = 信网学院督察分队警务化管理系统（新系统，抓取暂未实现）
 	SystemType int `json:"system_type"`
+	// WeeklyReportEnabled 控制是否发送周报（「每周统计边界日」的播报里附带的那份汇总）：
+	//   0 = 关闭；1 = 开启。默认 1，与加这个开关之前的行为一致。
+	WeeklyReportEnabled int `json:"weekly_report_enabled"`
+	// BoundaryReportTime 是「边界日」当天的播报时刻（HH:MM）。空串表示沿用每日播报时间。
+	BoundaryReportTime string `json:"boundary_report_time"`
 }
 type DingTalkRobot struct {
 	Name      string `json:"robot_name"`
@@ -57,7 +62,7 @@ type DailyReportLog struct {
 }
 
 func CreateDailyReportTables(db *sql.DB) error {
-	_, err := db.Exec(`PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS daily_report_config(aes_key BLOB PRIMARY KEY, vpn_login_url TEXT, username_vpn TEXT, password_vpn BLOB, vpn_police_style_server_url TEXT, username_police_style_server TEXT, password_police_style_server BLOB, fetch_time_everyday TEXT, set_status INT, auto_import INT DEFAULT 0, system_type INT DEFAULT 0); CREATE TABLE IF NOT EXISTS dingtalk_webbook_robots(robot_name TEXT PRIMARY KEY, dingtalk_webbook_url BLOB, dingtalk_webbook_password BLOB, set_status INT, aes_key BLOB, FOREIGN KEY(aes_key) REFERENCES daily_report_config(aes_key)); CREATE TABLE IF NOT EXISTS daily_report_cache(id TEXT PRIMARY KEY, response_raw TEXT); CREATE TABLE IF NOT EXISTS daily_report_auto_run(run_key TEXT PRIMARY KEY, op_time TEXT)`)
+	_, err := db.Exec(`PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS daily_report_config(aes_key BLOB PRIMARY KEY, vpn_login_url TEXT, username_vpn TEXT, password_vpn BLOB, vpn_police_style_server_url TEXT, username_police_style_server TEXT, password_police_style_server BLOB, fetch_time_everyday TEXT, set_status INT, auto_import INT DEFAULT 0, system_type INT DEFAULT 0, weekly_report_enabled INT DEFAULT 1, boundary_report_time TEXT DEFAULT ''); CREATE TABLE IF NOT EXISTS dingtalk_webbook_robots(robot_name TEXT PRIMARY KEY, dingtalk_webbook_url BLOB, dingtalk_webbook_password BLOB, set_status INT, aes_key BLOB, FOREIGN KEY(aes_key) REFERENCES daily_report_config(aes_key)); CREATE TABLE IF NOT EXISTS daily_report_cache(id TEXT PRIMARY KEY, response_raw TEXT); CREATE TABLE IF NOT EXISTS daily_report_auto_run(run_key TEXT PRIMARY KEY, op_time TEXT)`)
 	if err != nil {
 		return err
 	}
@@ -95,6 +100,18 @@ func ensureDailyReportConfigColumns(db *sql.DB) error {
 	if !columns["system_type"] {
 		// 已有配置默认按素拓系统（旧流程）处理，行为保持不变
 		if _, err := db.Exec(`ALTER TABLE daily_report_config ADD COLUMN system_type INT DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if !columns["weekly_report_enabled"] {
+		// 已有配置默认开启周报，与加这个开关之前的行为一致
+		if _, err := db.Exec(`ALTER TABLE daily_report_config ADD COLUMN weekly_report_enabled INT DEFAULT 1`); err != nil {
+			return err
+		}
+	}
+	if !columns["boundary_report_time"] {
+		// 空串表示边界日沿用每日播报时间
+		if _, err := db.Exec(`ALTER TABLE daily_report_config ADD COLUMN boundary_report_time TEXT DEFAULT ''`); err != nil {
 			return err
 		}
 	}
@@ -158,7 +175,7 @@ func decryptReport(key, data []byte) (string, error) {
 func GetDailyReportConfig(db *sql.DB) (*DailyReportConfig, error) {
 	var c DailyReportConfig
 	var p, pp []byte
-	err := db.QueryRow(`SELECT aes_key,vpn_login_url,username_vpn,password_vpn,vpn_police_style_server_url,username_police_style_server,password_police_style_server,fetch_time_everyday,set_status,auto_import,system_type FROM daily_report_config LIMIT 1`).Scan(&c.AESKey, &c.VPNLoginURL, &c.UsernameVPN, &p, &c.PoliceURL, &c.UsernamePolice, &pp, &c.FetchTime, &c.SetStatus, &c.AutoImport, &c.SystemType)
+	err := db.QueryRow(`SELECT aes_key,vpn_login_url,username_vpn,password_vpn,vpn_police_style_server_url,username_police_style_server,password_police_style_server,fetch_time_everyday,set_status,auto_import,system_type,weekly_report_enabled,boundary_report_time FROM daily_report_config LIMIT 1`).Scan(&c.AESKey, &c.VPNLoginURL, &c.UsernameVPN, &p, &c.PoliceURL, &c.UsernamePolice, &pp, &c.FetchTime, &c.SetStatus, &c.AutoImport, &c.SystemType, &c.WeeklyReportEnabled, &c.BoundaryReportTime)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -200,7 +217,9 @@ func SaveDailyReportConfig(db *sql.DB, c DailyReportConfig) error {
 			fetch_time_everyday = ?,
 			set_status = ?,
 			auto_import = ?,
-			system_type = ?
+			system_type = ?,
+			weekly_report_enabled = ?,
+			boundary_report_time = ?
 		WHERE aes_key = ?`,
 		c.VPNLoginURL,
 		c.UsernameVPN,
@@ -212,6 +231,8 @@ func SaveDailyReportConfig(db *sql.DB, c DailyReportConfig) error {
 		c.SetStatus,
 		c.AutoImport,
 		c.SystemType,
+		c.WeeklyReportEnabled,
+		c.BoundaryReportTime,
 		key,
 	)
 	if err != nil {
@@ -233,8 +254,11 @@ func SaveDailyReportConfig(db *sql.DB, c DailyReportConfig) error {
 				password_police_style_server,
 				fetch_time_everyday,
 				set_status,
-				auto_import
-			) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+				auto_import,
+				system_type,
+				weekly_report_enabled,
+				boundary_report_time
+			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			key,
 			c.VPNLoginURL,
 			c.UsernameVPN,
@@ -245,6 +269,9 @@ func SaveDailyReportConfig(db *sql.DB, c DailyReportConfig) error {
 			c.FetchTime,
 			c.SetStatus,
 			c.AutoImport,
+			c.SystemType,
+			c.WeeklyReportEnabled,
+			c.BoundaryReportTime,
 		); err != nil {
 			return err
 		}

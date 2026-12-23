@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"strings"
 	"bytes"
 	"embed"
 	"encoding/json"
@@ -12,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"PoliceStyleWorkspace/models"
@@ -57,6 +57,8 @@ func (a *App) DailyManagementSummary(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "学期日期无效")
 		return
 	}
+	boundary := a.loadWeekBoundary()
+	segments := weekSegments(start, end, boundary)
 	students, err := models.ListStudents(a.DB)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -67,12 +69,9 @@ func (a *App) DailyManagementSummary(w http.ResponseWriter, r *http.Request) {
 	for _, student := range students {
 		rows = append(rows, dailySummaryRow{ID: student.ID, Name: student.Name, Scores: make(map[string]float64)})
 	}
-	for index, weekStart := 0, start; weekStart.Before(end); index, weekStart = index+1, weekStart.AddDate(0, 0, 7) {
-		weekEnd := weekStart.AddDate(0, 0, 7)
-		if weekEnd.After(end) {
-			weekEnd = end
-		}
-		weeks = append(weeks, makeDailyWeek(index, weekStart, weekEnd))
+	for _, segment := range segments {
+		index, weekStart, weekEnd := segment.Index, segment.Start, segment.End
+		weeks = append(weeks, dailyWeekFromSegment(segment))
 		byID := make(map[string]*dailyStudentRow, len(students))
 		for _, student := range students {
 			row := dailyStudentRow{ID: student.ID, Name: student.Name, Scores: make(map[string]float64)}
@@ -87,12 +86,32 @@ func (a *App) DailyManagementSummary(w http.ResponseWriter, r *http.Request) {
 			for _, score := range byID[student.ID].Scores {
 				total += score
 			}
-			rows[i].Scores[fmt.Sprintf("week_%d", index)] = total
-			rows[i].Total += total
+			rows[i].Scores[fmt.Sprintf("week_%d", index)] = roundScore(total)
+			rows[i].Total = roundScore(rows[i].Total + total)
 		}
 	}
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Total > rows[j].Total })
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "weeks": weeks, "rows": rows})
+}
+
+// DailyManagementWeeks 返回某学期的周区间列表（按「每周统计边界」切分），
+// 供前端渲染左侧周列表，避免前端自己按 7 天硬算。
+func (a *App) DailyManagementWeeks(w http.ResponseWriter, r *http.Request) {
+	semester, err := models.GetSemester(a.DB, r.PathValue("name"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	segments, _, _, ok := a.weekSegmentsForSemester(*semester)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "学期日期无效")
+		return
+	}
+	weeks := make([]dailyWeek, 0, len(segments))
+	for _, segment := range segments {
+		weeks = append(weeks, dailyWeekFromSegment(segment))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "weeks": weeks})
 }
 
 func (a *App) DailyManagementWeek(w http.ResponseWriter, r *http.Request) {
@@ -106,21 +125,13 @@ func (a *App) DailyManagementWeek(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "周序号无效")
 		return
 	}
-	start, end, ok := semesterRange(*semester)
+	segment, _, _, ok := a.weekSegmentByIndex(*semester, weekIndex)
 	if !ok {
-		writeError(w, http.StatusBadRequest, "学期日期无效")
-		return
-	}
-	weekStart := start.AddDate(0, 0, weekIndex*7)
-	if !weekStart.Before(end) {
 		writeError(w, http.StatusBadRequest, "周序号超出学期范围")
 		return
 	}
-	weekEnd := weekStart.AddDate(0, 0, 7)
-	if weekEnd.After(end) {
-		weekEnd = end
-	}
-	week := makeDailyWeek(weekIndex, weekStart, weekEnd)
+	weekStart, weekEnd := segment.Start, segment.End
+	week := dailyWeekFromSegment(segment)
 	students, err := models.ListStudents(a.DB)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -151,21 +162,12 @@ func (a *App) ExportDailyManagementWeek(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "周序号无效")
 		return
 	}
-	start, end, ok := semesterRange(*semester)
+	segment, _, _, ok := a.weekSegmentByIndex(*semester, index)
 	if !ok {
-		writeError(w, 400, "学期日期无效")
-		return
-	}
-	weekStart := start.AddDate(0, 0, index*7)
-	if !weekStart.Before(end) {
 		writeError(w, 400, "周序号超出学期范围")
 		return
 	}
-	weekEnd := weekStart.AddDate(0, 0, 7)
-	if weekEnd.After(end) {
-		weekEnd = end
-	}
-	week, rows, err := a.dailyWeekRows(weekStart, weekEnd)
+	week, rows, err := a.dailyWeekRows(segment)
 	if err != nil {
 		writeError(w, 500, err.Error())
 		return
@@ -252,7 +254,7 @@ func (a *App) ExportDailyManagementWeek(w http.ResponseWriter, r *http.Request) 
 	}
 	_ = file.SetCellStyle(sheet, fmt.Sprintf("%s%d", totalCol, totalRow), fmt.Sprintf("%s%d", totalCol, totalRow), decimalStyle)
 	file.SetCellValue(sheet, fmt.Sprintf("%s%d", totalCol, totalRow), weekTotal)
-	if err := a.fillDailyExportDetails(file, weekStart, weekEnd); err != nil {
+	if err := a.fillDailyExportDetails(file, segment.Start, segment.End); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -385,6 +387,8 @@ type deductionDetailRow struct {
 	Content       string
 	Score         float64
 	IncludeWeekly bool
+	// Unassigned 表示这一行没有认定到具体学生（未认定）。
+	Unassigned bool
 }
 
 // includeWeeklyText renders the numeric include_weekly flag as 是/否.
@@ -431,6 +435,7 @@ func (a *App) deductionDetailRows(start, end time.Time) ([]deductionDetailRow, e
 				Content:       record.Content,
 				Score:         record.Score,
 				IncludeWeekly: record.IncludeWeekly,
+				Unassigned:    true,
 			})
 			continue
 		}
@@ -460,6 +465,7 @@ func (a *App) deductionDetailRows(start, end time.Time) ([]deductionDetailRow, e
 				Content:       record.Content,
 				Score:         record.Score,
 				IncludeWeekly: true,
+				Unassigned:    true,
 			})
 			continue
 		}
@@ -471,6 +477,7 @@ func (a *App) deductionDetailRows(start, end time.Time) ([]deductionDetailRow, e
 					Content:       record.Content + "_" + sub.Content,
 					Score:         record.Score / float64(len(subs)),
 					IncludeWeekly: true,
+					Unassigned:    true,
 				})
 				continue
 			}
@@ -515,13 +522,18 @@ func (a *App) addDeductionDetailsSheet(file *excelize.File, start, end time.Time
 	if err != nil {
 		return err
 	}
-	for i, detail := range rows {
-		excelRow := i + 2
+	// 学期汇总的「扣分记录」表不计未认定、分数为 0 的行（周导出的明细表不受影响）
+	excelRow := 2
+	for _, detail := range rows {
+		if detail.Unassigned || detail.Score == 0 {
+			continue
+		}
 		file.SetCellValue(sheet, fmt.Sprintf("A%d", excelRow), detail.Date)
 		file.SetCellValue(sheet, fmt.Sprintf("B%d", excelRow), detail.Name)
 		file.SetCellValue(sheet, fmt.Sprintf("C%d", excelRow), detail.Content)
 		file.SetCellValue(sheet, fmt.Sprintf("D%d", excelRow), detail.Score)
 		file.SetCellValue(sheet, fmt.Sprintf("E%d", excelRow), includeWeeklyText(detail.IncludeWeekly))
+		excelRow++
 	}
 	return nil
 }
@@ -555,12 +567,11 @@ func (a *App) ExportDailyManagementSummary(w http.ResponseWriter, r *http.Reques
 	for _, student := range students {
 		rows = append(rows, dailySummaryRow{ID: student.ID, Name: student.Name, Scores: map[string]float64{}})
 	}
-	for index, weekStart := 0, start; weekStart.Before(end); index, weekStart = index+1, weekStart.AddDate(0, 0, 7) {
-		weekEnd := weekStart.AddDate(0, 0, 7)
-		if weekEnd.After(end) {
-			weekEnd = end
-		}
-		weeks = append(weeks, makeDailyWeek(index, weekStart, weekEnd))
+	boundary := a.loadWeekBoundary()
+	segments := weekSegments(start, end, boundary)
+	for _, segment := range segments {
+		index, weekStart, weekEnd := segment.Index, segment.Start, segment.End
+		weeks = append(weeks, dailyWeekFromSegment(segment))
 		byID := map[string]*dailyStudentRow{}
 		for _, student := range students {
 			byID[student.ID] = &dailyStudentRow{ID: student.ID, Name: student.Name, Scores: map[string]float64{}}
@@ -574,8 +585,8 @@ func (a *App) ExportDailyManagementSummary(w http.ResponseWriter, r *http.Reques
 			for _, score := range byID[student.ID].Scores {
 				total += score
 			}
-			rows[i].Scores[fmt.Sprintf("week_%d", index)] = total
-			rows[i].Total += total
+			rows[i].Scores[fmt.Sprintf("week_%d", index)] = roundScore(total)
+			rows[i].Total = roundScore(rows[i].Total + total)
 		}
 	}
 	file := excelize.NewFile()
@@ -605,19 +616,19 @@ func (a *App) ExportDailyManagementSummary(w http.ResponseWriter, r *http.Reques
 	a.writeXLSX(w, file, fmt.Sprintf("%s-学期汇总.xlsx", semester.Name))
 }
 
-func (a *App) dailyWeekRows(start, end time.Time) (dailyWeek, []dailyStudentRow, error) {
+func (a *App) dailyWeekRows(segment weekSegment) (dailyWeek, []dailyStudentRow, error) {
 	students, err := models.ListStudents(a.DB)
 	if err != nil {
 		return dailyWeek{}, nil, err
 	}
-	week := makeDailyWeek(0, start, end)
+	week := dailyWeekFromSegment(segment)
 	rows := make([]dailyStudentRow, 0, len(students))
 	byID := map[string]*dailyStudentRow{}
 	for _, student := range students {
 		rows = append(rows, dailyStudentRow{ID: student.ID, Name: student.Name, Scores: map[string]float64{}})
 		byID[student.ID] = &rows[len(rows)-1]
 	}
-	if err := a.fillDailyScores(byID, start, end, false); err != nil {
+	if err := a.fillDailyScores(byID, segment.Start, segment.End, false); err != nil {
 		return dailyWeek{}, nil, err
 	}
 	return week, rows, nil
@@ -630,14 +641,6 @@ func (a *App) writeXLSX(w http.ResponseWriter, file *excelize.File, name string)
 	if err := file.Write(w); err != nil {
 		return
 	}
-}
-
-func makeDailyWeek(index int, start, end time.Time) dailyWeek {
-	dates := make([]string, 0, 7)
-	for day := start; day.Before(end); day = day.AddDate(0, 0, 1) {
-		dates = append(dates, day.Format("2006-01-02"))
-	}
-	return dailyWeek{Index: index, Start: start.Format("2006-01-02"), End: end.AddDate(0, 0, -1).Format("2006-01-02"), Dates: dates}
 }
 
 // fillDailyScores aggregates per-student daily shares. When includeNonCounted is
@@ -716,6 +719,7 @@ func (a *App) WorkspaceStats(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "统计总扣分失败: "+err.Error())
 		return
 	}
+	stats.TotalScore = roundScore(stats.TotalScore)
 	if err := a.DB.QueryRow(`SELECT
 		(SELECT COUNT(*) FROM police_style_records_single_subrecords r WHERE NOT EXISTS (SELECT 1 FROM ownership_single_subrecords o WHERE o.record_id = r.id)) +
 		(SELECT COUNT(*) FROM police_style_records_multi_subrecords r WHERE EXISTS (
@@ -911,7 +915,10 @@ func (a *App) setCurrentDutyDorm(stats *struct {
 		if len(dorms) == 0 {
 			return nil
 		}
-		weekIndex := int(now.Sub(start).Hours() / (24 * 7))
+		weekIndex := weekIndexAt(weekSegments(start, end, a.loadWeekBoundary()), now)
+		if weekIndex < 0 {
+			return nil
+		}
 		dutySeq := weekIndex%len(dorms) + 1
 		for _, dorm := range dorms {
 			if dorm.Seq == dutySeq {
@@ -924,7 +931,6 @@ func (a *App) setCurrentDutyDorm(stats *struct {
 	return nil
 }
 
-
 func (a *App) DailyManagementWeekRecords(w http.ResponseWriter, r *http.Request) {
 	semester, err := models.GetSemester(a.DB, r.PathValue("name"))
 	if err != nil {
@@ -936,20 +942,12 @@ func (a *App) DailyManagementWeekRecords(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "周序号无效")
 		return
 	}
-	start, end, ok := semesterRange(*semester)
+	segment, _, _, ok := a.weekSegmentByIndex(*semester, weekIndex)
 	if !ok {
-		writeError(w, http.StatusBadRequest, "学期日期无效")
-		return
-	}
-	weekStart := start.AddDate(0, 0, weekIndex*7)
-	if !weekStart.Before(end) {
 		writeError(w, http.StatusBadRequest, "周序号超出学期范围")
 		return
 	}
-	weekEnd := weekStart.AddDate(0, 0, 7)
-	if weekEnd.After(end) {
-		weekEnd = end
-	}
+	weekStart, weekEnd := segment.Start, segment.End
 
 	students, err := models.ListStudents(a.DB)
 	if err != nil {
@@ -978,19 +976,21 @@ func (a *App) DailyManagementWeekRecords(w http.ResponseWriter, r *http.Request)
 		StudentNames  string   `json:"student_names"`
 		// TemplateSaved 表示这条记录的「申诉情况说明」已经写了内容，前端在最左
 		// 列显示「已保存」标记；只有照片、或批量导出自动建的空条目都不算。
-		TemplateSaved bool `json:"template_saved"`
+		TemplateSaved bool   `json:"template_saved"`
+		SourceUUID    string `json:"source_uuid"`
 	}
 	// 查询常规扣分记录。必须用 LEFT JOIN：未认定（没有任何认定学生）的记录也要
 	// 出现在本周扣分条目里，INNER JOIN 会把它们整条丢掉。没有归属时
 	// GROUP_CONCAT 返回 NULL，需 COALESCE 成空串才能扫进 string。
 	singleRows, err := a.DB.Query(`
 		SELECT r.id, r.submit_date, r.student_name, r.content, r.score, r.include_weekly,
-			COALESCE(GROUP_CONCAT(o.student_id, ','), ''), COALESCE(GROUP_CONCAT(s.stu_name, ','), '')
+			COALESCE(GROUP_CONCAT(o.student_id, ','), ''), COALESCE(GROUP_CONCAT(s.stu_name, ','), ''),
+			COALESCE(r.source_uuid, '')
 		FROM police_style_records_single_subrecords r
 		LEFT JOIN ownership_single_subrecords o ON o.record_id = r.id
 		LEFT JOIN students s ON s.id = o.student_id
 		WHERE r.submit_date >= ? AND r.submit_date < ?
-		GROUP BY r.id, r.submit_date, r.student_name, r.content, r.score, r.include_weekly
+		GROUP BY r.id, r.submit_date, r.student_name, r.content, r.score, r.include_weekly, r.source_uuid
 		ORDER BY r.submit_date, r.id`,
 		weekStart.Format("2006-01-02 15:04:05"), weekEnd.Format("2006-01-02 15:04:05"))
 	if err != nil {
@@ -1000,10 +1000,10 @@ func (a *App) DailyManagementWeekRecords(w http.ResponseWriter, r *http.Request)
 	defer singleRows.Close()
 	var singleRecords []singleRecord
 	for singleRows.Next() {
-		var id, date, studentName, content, idsStr, namesStr string
+		var id, date, studentName, content, idsStr, namesStr, sourceUUID string
 		var score float64
 		var includeWeekly int
-		if err := singleRows.Scan(&id, &date, &studentName, &content, &score, &includeWeekly, &idsStr, &namesStr); err != nil {
+		if err := singleRows.Scan(&id, &date, &studentName, &content, &score, &includeWeekly, &idsStr, &namesStr, &sourceUUID); err != nil {
 			writeError(w, http.StatusInternalServerError, "读取常规扣分记录失败: "+err.Error())
 			return
 		}
@@ -1018,6 +1018,7 @@ func (a *App) DailyManagementWeekRecords(w http.ResponseWriter, r *http.Request)
 			Content: content, Score: score, IncludeWeekly: includeWeekly != 0,
 			StudentIDs: studentIDs, StudentNames: studentNames,
 			TemplateSaved: appealTemplateSaved(record, found),
+			SourceUUID:    sourceUUID,
 		})
 	}
 
@@ -1037,10 +1038,11 @@ func (a *App) DailyManagementWeekRecords(w http.ResponseWriter, r *http.Request)
 		Score      float64          `json:"score"`
 		Subs       []multiSubRecord `json:"subs"`
 		// TemplateSaved 同 singleRecord：申诉情况说明有内容才为 true。
-		TemplateSaved bool `json:"template_saved"`
+		TemplateSaved bool   `json:"template_saved"`
+		SourceUUID    string `json:"source_uuid"`
 	}
 	multiRows, err := a.DB.Query(`
-		SELECT r.id, r.submit_date, r.dorm_name, r.content, r.score
+		SELECT r.id, r.submit_date, r.dorm_name, r.content, r.score, COALESCE(r.source_uuid, '')
 		FROM police_style_records_multi_subrecords r
 		WHERE r.submit_date >= ? AND r.submit_date < ?
 		ORDER BY r.submit_date, r.id`,
@@ -1053,14 +1055,14 @@ func (a *App) DailyManagementWeekRecords(w http.ResponseWriter, r *http.Request)
 	multiMap := make(map[string]*multiRecord)
 	var multiOrder []string
 	for multiRows.Next() {
-		var id, date, dormName, content string
+		var id, date, dormName, content, sourceUUID string
 		var score float64
-		if err := multiRows.Scan(&id, &date, &dormName, &content, &score); err != nil {
+		if err := multiRows.Scan(&id, &date, &dormName, &content, &score, &sourceUUID); err != nil {
 			writeError(w, http.StatusInternalServerError, "读取寝室整体差记录失败: "+err.Error())
 			return
 		}
 		record, found := store.getRecord(appealRecordIDFromKey(id))
-		multiMap[id] = &multiRecord{ID: id, SubmitDate: date, Date: date[:10], DormName: dormName, Content: content, Score: score, TemplateSaved: appealTemplateSaved(record, found)}
+		multiMap[id] = &multiRecord{ID: id, SubmitDate: date, Date: date[:10], DormName: dormName, Content: content, Score: score, TemplateSaved: appealTemplateSaved(record, found), SourceUUID: sourceUUID}
 		multiOrder = append(multiOrder, id)
 	}
 
@@ -1114,5 +1116,3 @@ func (a *App) DailyManagementWeekRecords(w http.ResponseWriter, r *http.Request)
 		"multi":  multiRecords,
 	})
 }
-
-

@@ -17,9 +17,11 @@ package handlers
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -38,8 +40,10 @@ const (
 	xinwangTypeSchoolSuper = "school_supervisor"
 	xinwangTypeAppealAdj   = "appeal_adjust"
 
-	// 校督扣分里表示「整个寝室」的文案，命中后落进寝室整体差（母项 + 子项）
+	// 扣分内容里包含这些关键词的，落进「寝室整体差」表（母项）。默认来源按大队督察扣分处理，
+	// 只有源记录本身是校督（type = school_supervisor）才按校督类型。
 	xinwangWholeDormReason = "寝室整体不达标"
+	xinwangWholeDormAlt    = "寝室整体差"
 
 	// 单次抓取最多翻多少页（一天的数据远小于这个量）
 	xinwangMaxPages = 10
@@ -54,7 +58,9 @@ var xinwangInspectionTypes = []string{
 }
 
 type xinwangRecord struct {
-	ID            string   `json:"id"`
+	ID string `json:"id"`
+	// SplitID 是均分（拆分）操作的组标识：同一 splitId 的多条记录是同一条扣分的均分结果。
+	SplitID       string   `json:"splitId"`
 	Type          string   `json:"type"`
 	Dedate        string   `json:"dedate"`
 	TimeSlot      string   `json:"timeSlot"`
@@ -97,11 +103,14 @@ type xinwangRawDump struct {
 	Date     string          `json:"date"`
 	SquadID  string          `json:"squad_id"`
 	Total    int             `json:"total"`
+	Persist  bool            `json:"persist"`
 	Imported int             `json:"imported"`
 	Skipped  int             `json:"skipped"`
 	Photos   int             `json:"photos"`
 	Errors   []string        `json:"errors,omitempty"`
 	Records  []xinwangRecord `json:"records"`
+	// Supplement 是回看窗口里「此前没播报过」的记录（补播用）。
+	Supplement []xinwangRecord `json:"supplement,omitempty"`
 }
 
 // normalizeXinwangBase 取 scheme://host 作为接口根（去掉路径与结尾斜杠）。
@@ -314,6 +323,59 @@ func xinwangFetchRecords(client *http.Client, base, token, squadID, date string)
 	return all, nil
 }
 
+// xinwangNoticeNature 把违纪通知单的 level/score 翻成页面上显示的性质文字。
+// 前端映射：level == "major" → 大队通报批评，否则 → 轻微违纪通知单；
+// 1 分的「学生处通报批评」在数据里同样是 major，所以再按分值兜一层。
+func xinwangNoticeNature(level string, score float64) string {
+	switch {
+	case score >= 1:
+		return "学生处通报批评"
+	case strings.EqualFold(strings.TrimSpace(level), "major"):
+		return "大队通报批评"
+	case strings.EqualFold(strings.TrimSpace(level), "minor"):
+		return "轻微违纪通知单"
+	case score >= 0.5:
+		return "大队通报批评"
+	case score > 0:
+		return "轻微违纪通知单"
+	}
+	return ""
+}
+
+// xinwangFetchDisciplineNotices 抓某个月的违纪通知单，返回「扣分记录 ID → 性质文字」。
+// 接口：GET /api/discipline-notices?month=YYYY-MM（month 必填），
+// 返回里 deductionId 与扣分记录的 id 一致，用它把性质挂到扣分项上。
+func xinwangFetchDisciplineNotices(client *http.Client, base, token, month string) (map[string]string, error) {
+	if strings.TrimSpace(month) == "" {
+		return nil, nil
+	}
+	query := url.Values{}
+	query.Set("month", month)
+	data, err := xinwangRequest(client, http.MethodGet, base+"/api/discipline-notices?"+query.Encode(), token, nil)
+	if err != nil {
+		return nil, err
+	}
+	var rows []struct {
+		DeductionID string  `json:"deductionId"`
+		Level       string  `json:"level"`
+		Score       float64 `json:"score"`
+	}
+	if err := json.Unmarshal(data, &rows); err != nil {
+		return nil, fmt.Errorf("解析违纪通知单失败: %w", err)
+	}
+	natures := make(map[string]string, len(rows))
+	for _, row := range rows {
+		id := strings.TrimSpace(row.DeductionID)
+		if id == "" {
+			continue
+		}
+		if nature := xinwangNoticeNature(row.Level, row.Score); nature != "" {
+			natures[id] = nature
+		}
+	}
+	return natures, nil
+}
+
 // xinwangRanking 是区队在本年级内的排名。
 type xinwangRanking struct {
 	Grade string
@@ -454,7 +516,149 @@ func xinwangContentForRecord(rec xinwangRecord) string {
 	return builder.String()
 }
 
-func (a *App) xinwangImport(client *http.Client, base, token string, records []xinwangRecord, squadName string) (int, int, int, []dailyReportRecord, []string) {
+// xinwangIsWholeDormContent 判断扣分内容是否属于「寝室整体差」：
+// 包含「寝室整体不达标」或「寝室整体差」任一关键词即可。
+func xinwangIsWholeDormContent(content string) bool {
+	return strings.Contains(content, xinwangWholeDormReason) || strings.Contains(content, xinwangWholeDormAlt)
+}
+
+// xinwangImportItem 是入库/播报的最小单位：普通记录一条一项；带 splitId 的均分记录
+// 按 splitId 合并成一项（归责人员合并、分值合并，source_uuid 记 splitId）。
+type xinwangImportItem struct {
+	SourceUUID string
+	IsSplit    bool
+	Records    []xinwangRecord
+}
+
+// xinwangGroupImportItems 把抓到的记录按 splitId 分组：带 splitId 的记录合并成一项，
+// 其余每条单独一项。
+func xinwangGroupImportItems(records []xinwangRecord) []xinwangImportItem {
+	items := make([]xinwangImportItem, 0, len(records))
+	index := map[string]int{}
+	for _, rec := range records {
+		splitID := strings.TrimSpace(rec.SplitID)
+		if splitID == "" {
+			items = append(items, xinwangImportItem{SourceUUID: rec.ID, Records: []xinwangRecord{rec}})
+			continue
+		}
+		if at, ok := index[splitID]; ok {
+			items[at].Records = append(items[at].Records, rec)
+			continue
+		}
+		index[splitID] = len(items)
+		items = append(items, xinwangImportItem{SourceUUID: splitID, IsSplit: true, Records: []xinwangRecord{rec}})
+	}
+	return items
+}
+
+// xinwangMergeSplitRecords 把同一 splitId 的多条均分记录合并成一条：
+// 归责学生合并、分值合并（申诉通过的按 0 分计）、扣分内容取公共原因，
+// source_uuid 记 splitId。
+func (a *App) xinwangMergeSplitRecords(recs []xinwangRecord, cache map[string]xinwangStudent, natures map[string]string, squadName string) (models.DeductionRecord, []string, string) {
+	first := recs[0]
+	content := strings.TrimSpace(first.Reason)
+	if content == "" {
+		base := first
+		base.StudentName, base.BedNumber = "", ""
+		content = xinwangContentForRecord(base)
+	}
+	// 性质：先看 splitId，再看各子记录 id
+	nature := strings.TrimSpace(natures[strings.TrimSpace(first.SplitID)])
+	if nature == "" {
+		for _, rec := range recs {
+			if n := strings.TrimSpace(natures[rec.ID]); n != "" {
+				nature = n
+				break
+			}
+		}
+	}
+	if nature != "" && content != "" {
+		content += "(" + nature + ")"
+	}
+	seenStudent := map[string]bool{}
+	seenName := map[string]bool{}
+	var studentIDs, names []string
+	score := 0.0
+	for _, rec := range recs {
+		ids, name := a.xinwangResolveStudent(cache, rec)
+		if name == "" {
+			name = xinwangRecordName(rec, squadName)
+		}
+		if name != "" && !seenName[name] {
+			seenName[name] = true
+			names = append(names, name)
+		}
+		for _, id := range ids {
+			if !seenStudent[id] {
+				seenStudent[id] = true
+				studentIDs = append(studentIDs, id)
+			}
+		}
+		if !strings.EqualFold(strings.TrimSpace(rec.AppealStatus), "passed") {
+			score += rec.Score
+		}
+	}
+	draft := models.DeductionRecord{
+		SubmitDate:        xinwangSubmitDate(first),
+		StudentID:         strings.Join(studentIDs, ","),
+		StudentName:       strings.Join(names, ","),
+		Content:           content,
+		Score:             roundScore(score),
+		IncludeWeekly:     true,
+		SchoolSupervision: first.Type == xinwangTypeSchoolSuper,
+		SourceUUID:        strings.TrimSpace(first.SplitID),
+	}
+	return draft, studentIDs, content
+}
+
+// xinwangFindSplitExisting：均分记录入库判重 —— 先看 splitId，再看各子记录的 id。
+func (a *App) xinwangFindSplitExisting(splitID string, recs []xinwangRecord) (string, bool) {
+	lookup := func(uuid string) (string, bool) {
+		uuid = strings.TrimSpace(uuid)
+		if uuid == "" {
+			return "", false
+		}
+		if id, ok, err := models.FindDeductionRecordIDBySourceUUID(a.DB, uuid); err == nil && ok {
+			return id, true
+		}
+		if id, ok, err := models.FindMultiDeductionIDBySourceUUID(a.DB, uuid); err == nil && ok {
+			return id, true
+		}
+		return "", false
+	}
+	if id, ok := lookup(splitID); ok {
+		return id, true
+	}
+	for _, rec := range recs {
+		if id, ok := lookup(rec.ID); ok {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+// xinwangMergePhotos 合并一组记录的照片地址（去重）。
+func xinwangMergePhotos(recs []xinwangRecord) xinwangRecord {
+	out := xinwangRecord{}
+	seen := map[string]bool{}
+	for _, rec := range recs {
+		urls := append([]string{}, rec.PhotoURLs...)
+		if u := strings.TrimSpace(rec.PhotoURL); u != "" {
+			urls = append(urls, u)
+		}
+		for _, u := range urls {
+			u = strings.TrimSpace(u)
+			if u == "" || seen[u] {
+				continue
+			}
+			seen[u] = true
+			out.PhotoURLs = append(out.PhotoURLs, u)
+		}
+	}
+	return out
+}
+
+func (a *App) xinwangImport(client *http.Client, base, token string, records []xinwangRecord, squadName string, natures map[string]string, persist bool) (int, int, int, []dailyReportRecord, []string) {
 	imported, skipped, photos := 0, 0, 0
 	reportRecords := make([]dailyReportRecord, 0, len(records))
 	var problems []string
@@ -462,7 +666,7 @@ func (a *App) xinwangImport(client *http.Client, base, token string, records []x
 	cache := map[string]xinwangStudent{}
 
 	// addReport 把一条记录写进播报。notStored=true 表示这条没有对应的本地记录
-	// （申诉已通过 / 复议调整 / 落库失败），ID 列会标注「未入库」。
+	// （自动入库关闭 / 申诉已通过 / 复议调整 / 落库失败），ID 列会标注「未入库」。
 	addReport := func(id, date, names, description string, score float64, notStored bool) {
 		if notStored {
 			id += "（未入库）"
@@ -476,21 +680,78 @@ func (a *App) xinwangImport(client *http.Client, base, token string, records []x
 		})
 	}
 
-	for _, rec := range records {
+	for _, item := range xinwangGroupImportItems(records) {
+		if item.IsSplit {
+			recs := item.Records
+			first := recs[0]
+			date := strings.TrimSpace(first.Dedate)
+			merged, studentIDs, content := a.xinwangMergeSplitRecords(recs, cache, natures, squadName)
+			recordID := models.DeductionRecordID(merged)
+			notStored := false
+			switch {
+			case content == "":
+				skipped++
+				notStored = true
+			case first.Type == xinwangTypeAppealAdj:
+				skipped++
+				notStored = true
+			case !persist:
+				skipped++
+				notStored = true
+			default:
+				// 先看 splitId，再看各子记录 id
+				if existingID, found := a.xinwangFindSplitExisting(item.SourceUUID, recs); found {
+					skipped++
+					recordID = existingID
+					break
+				}
+				if _, err := models.CreateDeductionRecordWithOwnership(a.DB, merged, studentIDs); err != nil {
+					skipped++
+					if strings.Contains(err.Error(), "已存在") {
+						break
+					}
+					problems = append(problems, "均分记录落库失败: "+err.Error())
+					notStored = true
+					break
+				}
+				imported++
+				photos += a.xinwangSavePhotosForRecord(client, base, token, recordID, xinwangMergePhotos(recs), &problems)
+			}
+			addReport(recordID, date, merged.StudentName, content, merged.Score, notStored)
+			continue
+		}
+		rec := item.Records[0]
 		date := strings.TrimSpace(rec.Dedate)
 		content := xinwangContentForRecord(rec)
+		// 违纪通知单里有的扣分项，在内容结尾补上性质，例如
+		// 「规定时间外违规使用电子产品(大队通报批评)」；没有通知单的保持原样。
+		if nature := strings.TrimSpace(natures[rec.ID]); nature != "" && content != "" {
+			content += "(" + nature + ")"
+		}
 		submitDate := xinwangSubmitDate(rec)
 
-		// 校督 + 「寝室整体不达标」→ 寝室整体差（母项内容就是原因，不建子项）
-		if rec.Type == xinwangTypeSchoolSuper && strings.Contains(rec.Reason, xinwangWholeDormReason) {
-			reason := strings.TrimSpace(rec.Reason)
+		// 申诉已通过的记录照样入库，只是扣分记 0
+		recordScore := rec.Score
+		if strings.EqualFold(strings.TrimSpace(rec.AppealStatus), "passed") {
+			recordScore = 0
+		}
+
+		// 扣分内容包含「寝室整体不达标」/「寝室整体差」→ 寝室整体差（母项内容就是扣分内容，不建子项）。
+		// 不再限定校督类型：默认按大队督察扣分，只有源记录本身是校督才按校督类型。
+		if xinwangIsWholeDormContent(content) {
 			room := strings.TrimSpace(rec.DormRoom)
-			recordID, already, err := a.xinwangSaveWholeDorm(rec, submitDate, reason)
+			reportID := models.MultiDeductionRecordID(models.MultiDeductionRecord{SubmitDate: submitDate, DormName: room, Content: content, Score: recordScore, SchoolSupervision: rec.Type == xinwangTypeSchoolSuper})
+			if !persist {
+				skipped++
+				addReport(reportID, date, room, content, recordScore, true)
+				continue
+			}
+			recordID, already, err := a.xinwangSaveWholeDorm(rec, submitDate, content)
 			switch {
 			case err != nil:
 				problems = append(problems, "寝室整体差落库失败: "+err.Error())
 				skipped++
-				addReport(models.MultiDeductionRecordID(models.MultiDeductionRecord{SubmitDate: submitDate, DormName: room, Content: reason, Score: rec.Score}), date, room, reason, rec.Score, true)
+				addReport(reportID, date, room, content, recordScore, true)
 				continue
 			case already:
 				skipped++
@@ -498,7 +759,7 @@ func (a *App) xinwangImport(client *http.Client, base, token string, records []x
 				imported++
 				photos += a.xinwangSavePhotosForRecord(client, base, token, recordID, rec, &problems)
 			}
-			addReport(recordID, date, room, reason, rec.Score, false)
+			addReport(recordID, date, room, content, recordScore, false)
 			continue
 		}
 
@@ -512,9 +773,11 @@ func (a *App) xinwangImport(client *http.Client, base, token string, records []x
 			StudentID:         strings.Join(studentIDs, ","),
 			StudentName:       studentName,
 			Content:           content,
-			Score:             rec.Score,
+			Score:             recordScore,
 			IncludeWeekly:     true,
 			SchoolSupervision: rec.Type == xinwangTypeSchoolSuper,
+			// 源系统记录 UUID，用于把本地记录和源系统记录对上（更新/去重用）
+			SourceUUID: rec.ID,
 		}
 		// 与入库时同一算法，保证播报里的 ID 就是库里的 ID
 		recordID := models.DeductionRecordID(draft)
@@ -527,10 +790,21 @@ func (a *App) xinwangImport(client *http.Client, base, token string, records []x
 		case rec.Type == xinwangTypeAppealAdj:
 			skipped++
 			notStored = true
-		case strings.EqualFold(strings.TrimSpace(rec.AppealStatus), "passed"):
+		case !persist:
 			skipped++
 			notStored = true
 		default:
+			// 先按源记录 UUID 判重（常规 / 整体差两个表都查）：同一个源记录只会入库一次，
+			// 即使以后源系统改了内容、分数、姓名，也不会再插一条。
+			if existingID, found, err := models.FindDeductionRecordIDBySourceUUID(a.DB, rec.ID); err == nil && found {
+				skipped++
+				recordID = existingID
+				break
+			} else if existingID, found, err := models.FindMultiDeductionIDBySourceUUID(a.DB, rec.ID); err == nil && found {
+				skipped++
+				recordID = existingID
+				break
+			}
 			if _, err := models.CreateDeductionRecordWithOwnership(a.DB, draft, studentIDs); err != nil {
 				skipped++
 				if strings.Contains(err.Error(), "已存在") {
@@ -543,7 +817,7 @@ func (a *App) xinwangImport(client *http.Client, base, token string, records []x
 			imported++
 			photos += a.xinwangSavePhotosForRecord(client, base, token, recordID, rec, &problems)
 		}
-		addReport(recordID, date, studentName, content, rec.Score, notStored)
+		addReport(recordID, date, studentName, content, recordScore, notStored)
 	}
 	return imported, skipped, photos, reportRecords, problems
 }
@@ -580,19 +854,33 @@ func (a *App) xinwangSaveWholeDorm(rec xinwangRecord, submitDate, content string
 	if dormName == "" {
 		return "", false, fmt.Errorf("记录 %s 缺少寝室号", rec.ID)
 	}
+	// 先按源记录 UUID 判重：同一条源记录（内容/分数变了也一样）只入库一次
+	if existingID, found, err := models.FindMultiDeductionIDBySourceUUID(a.DB, rec.ID); err != nil {
+		return "", false, err
+	} else if found {
+		return existingID, true, nil
+	}
+	// 申诉已通过的记录照样入库，只是扣分记 0
+	score := rec.Score
+	if strings.EqualFold(strings.TrimSpace(rec.AppealStatus), "passed") {
+		score = 0
+	}
 	mother, err := models.CreateMultiDeductionRecord(a.DB, models.MultiDeductionRecord{
-		SubmitDate: submitDate,
-		DormName:   dormName,
-		Content:    content,
-		Score:      rec.Score,
+		SubmitDate:        submitDate,
+		DormName:          dormName,
+		Content:           content,
+		Score:             score,
+		SchoolSupervision: rec.Type == xinwangTypeSchoolSuper,
+		SourceUUID:        rec.ID,
 	})
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint") {
 			existing := models.MultiDeductionRecordID(models.MultiDeductionRecord{
-				SubmitDate: submitDate,
-				DormName:   dormName,
-				Content:    content,
-				Score:      rec.Score,
+				SubmitDate:        submitDate,
+				DormName:          dormName,
+				Content:           content,
+				Score:             score,
+				SchoolSupervision: rec.Type == xinwangTypeSchoolSuper,
 			})
 			return existing, true, nil
 		}
@@ -692,6 +980,143 @@ func xinwangDownloadPhoto(client *http.Client, base, token, photoPath string) ([
 
 // fetchXinwangDailyReport 抓取「信网学院督察分队警务化管理系统」当天的记录：
 // 登录 → 用本地区队名换 squadId → 抓 4 类扣分 → 直接落库（含照片）→ 生成播报正文。
+// xinwangLookbackDates 返回回看窗口的日期（首尾都含）：
+// 从「上一周的边界日」到「昨天」。边界取「每周管理设置」里的星期几；
+// 例：边界为周五、今天周三 → 上周五 ~ 本周二；今天正好是边界日 → 上周五 ~ 昨天。
+func (a *App) xinwangLookbackDates(today time.Time) []string {
+	yesterday := today.AddDate(0, 0, -1)
+	boundary := a.loadWeekBoundary()
+	cursor := yesterday
+	for i := 0; i < 7; i++ {
+		if int(cursor.Weekday()) == boundary.Weekday {
+			break
+		}
+		cursor = cursor.AddDate(0, 0, -1)
+	}
+	dates := make([]string, 0, 7)
+	for d := cursor; !d.After(yesterday); d = d.AddDate(0, 0, 1) {
+		dates = append(dates, d.Format("2006-01-02"))
+	}
+	return dates
+}
+
+// xinwangReportedIDs 收集播报日志里已经播报过的记录 ID（新系统记录的 UUID）。
+// 数据来自 daily_report_cache.response_raw（daily_report_log 引用的原始抓取数据）。
+func (a *App) xinwangReportedIDs() map[string]bool {
+	ids := map[string]bool{}
+	rows, err := a.DB.Query(`SELECT response_raw FROM daily_report_cache`)
+	if err != nil {
+		log.Printf("[每日播报] 读取播报日志原始数据失败: %v", err)
+		return ids
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw sql.NullString
+		if err := rows.Scan(&raw); err != nil || !raw.Valid || strings.TrimSpace(raw.String) == "" {
+			continue
+		}
+		var dump struct {
+			Source  string `json:"source"`
+			Records []struct {
+				ID      string `json:"id"`
+				SplitID string `json:"splitId"`
+			} `json:"records"`
+			Supplement []struct {
+				ID      string `json:"id"`
+				SplitID string `json:"splitId"`
+			} `json:"supplement"`
+		}
+		if json.Unmarshal([]byte(raw.String), &dump) != nil || dump.Source != "xinwang" {
+			continue
+		}
+		for _, r := range dump.Records {
+			if r.ID != "" {
+				ids[r.ID] = true
+			}
+			if sid := strings.TrimSpace(r.SplitID); sid != "" {
+				ids[sid] = true
+			}
+		}
+		for _, r := range dump.Supplement {
+			if r.ID != "" {
+				ids[r.ID] = true
+			}
+			if sid := strings.TrimSpace(r.SplitID); sid != "" {
+				ids[sid] = true
+			}
+		}
+	}
+	return ids
+}
+
+// xinwangFetchSupplement 抓回看窗口（上一周边界日 ~ 昨天）内的记录，
+// 只留下「此前没播报过」的——即后来新增/补录的增量。
+func (a *App) xinwangFetchSupplement(client *http.Client, base, token, squadID string, today time.Time) ([]xinwangRecord, []string) {
+	reported := a.xinwangReportedIDs()
+	records := make([]xinwangRecord, 0)
+	var problems []string
+	for _, date := range a.xinwangLookbackDates(today) {
+		dayRecords, err := xinwangFetchRecords(client, base, token, squadID, date)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("回看 %s 抓取失败: %v", date, err))
+			continue
+		}
+		// 按 splitId 分组：均分组要整组判断、整组补（合并入库需要全部子记录）
+		groups := map[string][]xinwangRecord{}
+		order := make([]string, 0, len(dayRecords))
+		for _, rec := range dayRecords {
+			key := "id:" + rec.ID
+			if sid := strings.TrimSpace(rec.SplitID); sid != "" {
+				key = "split:" + sid
+			}
+			if _, ok := groups[key]; !ok {
+				order = append(order, key)
+			}
+			groups[key] = append(groups[key], rec)
+		}
+		for _, key := range order {
+			g := groups[key]
+			if sid := strings.TrimPrefix(key, "split:"); sid != key {
+				// 先看 splitId
+				if reported[sid] {
+					continue
+				}
+				// 没有 splitId 记录的历史日志：子记录 id 全部播报过也算已播报
+				allReported := true
+				for _, r := range g {
+					if r.ID == "" || !reported[r.ID] {
+						allReported = false
+						break
+					}
+				}
+				if allReported {
+					continue
+				}
+				records = append(records, g...)
+				reported[sid] = true
+				for _, r := range g {
+					if r.ID != "" {
+						reported[r.ID] = true
+					}
+				}
+				continue
+			}
+			rec := g[0]
+			if rec.ID == "" || reported[rec.ID] {
+				continue
+			}
+			reported[rec.ID] = true
+			records = append(records, rec)
+		}
+	}
+	sort.SliceStable(records, func(i, j int) bool {
+		if records[i].Dedate == records[j].Dedate {
+			return records[i].CreatedAt < records[j].CreatedAt
+		}
+		return records[i].Dedate < records[j].Dedate
+	})
+	return records, problems
+}
 func (a *App) fetchXinwangDailyReport(client *http.Client, config *models.DailyReportConfig, today string) (string, string, string, []string) {
 	base, err := normalizeXinwangBase(config.PoliceURL)
 	if err != nil {
@@ -728,21 +1153,59 @@ func (a *App) fetchXinwangDailyReport(client *http.Client, config *models.DailyR
 	// 区队年级排名（取不到就不显示，不影响播报）
 	ranking, rankErr := xinwangSquadRanking(client, base, token, squadID)
 
-	imported, skipped, photos, reportRecords, problems := a.xinwangImport(client, base, token, records, squadName)
+	// 回看窗口：从上一周的边界日到昨天。窗口里的记录与播报日志比对，多出来的就是增量（补播 + 落库）。
+	lookbackDates := a.xinwangLookbackDates(reportDate)
+
+	// 违纪通知单：给命中的扣分项在内容结尾补上性质。
+	// 报告月和回看窗口跨到的月份都要抓，否则跨月的补录项拿不到性质。
+	noticeMonths := map[string]bool{reportDate.Format("2006-01"): true}
+	for _, d := range lookbackDates {
+		noticeMonths[d[:7]] = true
+	}
+	natures := map[string]string{}
+	var noticeErr error
+	for month := range noticeMonths {
+		monthNatures, err := xinwangFetchDisciplineNotices(client, base, token, month)
+		if err != nil {
+			noticeErr = err
+			continue
+		}
+		for id, nature := range monthNatures {
+			natures[id] = nature
+		}
+	}
+
+	// 是否落库由「播报配置 → 自动入库」控制：关闭时只播报、不写库、不抓照片
+	persist := config.AutoImport != 0
+	imported, skipped, photos, reportRecords, problems := a.xinwangImport(client, base, token, records, squadName, natures, persist)
+	if noticeErr != nil {
+		problems = append(problems, "违纪通知单获取失败: "+noticeErr.Error())
+	}
 	if rankErr != nil {
 		problems = append(problems, "区队排名获取失败: "+rankErr.Error())
 	}
 
+	// 回看窗口里的增量记录：同一套导入逻辑（受 auto_import 控制），单独成「补播」区。
+	supplementRecords, supplementProblems := a.xinwangFetchSupplement(client, base, token, squadID, reportDate)
+	problems = append(problems, supplementProblems...)
+	sImported, sSkipped, sPhotos, supplementReport, sProblems := a.xinwangImport(client, base, token, supplementRecords, squadName, natures, persist)
+	imported += sImported
+	skipped += sSkipped
+	photos += sPhotos
+	problems = append(problems, sProblems...)
+
 	dump := xinwangRawDump{
-		Source:   "xinwang",
-		Date:     date,
-		SquadID:  squadID,
-		Total:    len(records),
-		Imported: imported,
-		Skipped:  skipped,
-		Photos:   photos,
-		Errors:   problems,
-		Records:  records,
+		Source:     "xinwang",
+		Date:       date,
+		SquadID:    squadID,
+		Total:      len(records),
+		Imported:   imported,
+		Skipped:    skipped,
+		Persist:    persist,
+		Photos:     photos,
+		Errors:     problems,
+		Records:    records,
+		Supplement: supplementRecords,
 	}
 	rawData, _ := json.Marshal(dump)
 
@@ -750,5 +1213,32 @@ func (a *App) fetchXinwangDailyReport(client *http.Client, config *models.DailyR
 	if err != nil {
 		return "播报格式化失败", err.Error(), string(rawData), nil
 	}
+	if len(supplementReport) > 0 {
+		content += formatDailyReportSupplement(supplementReport)
+	}
 	return "成功", content, string(rawData), atMobiles
+}
+
+// formatDailyReportSupplement 生成追加在每日播报后面的「补播」区块（前几日新增记录）。
+func formatDailyReportSupplement(records []dailyReportRecord) string {
+	var b strings.Builder
+	b.WriteString("\n\n**补播：前几日新增记录 ")
+	b.WriteString(strconv.Itoa(len(records)))
+	b.WriteString(" 条**\n\n")
+	b.WriteString("| 记录ID | 日期 | 名字 | 扣分项目 | 分数 |\n")
+	b.WriteString("|---|---|---|---|---|\n")
+	for _, record := range records {
+		b.WriteString("| ")
+		b.WriteString(markdownEscapeTableCell(record.ID))
+		b.WriteString(" | ")
+		b.WriteString(markdownEscapeTableCell(record.Date))
+		b.WriteString(" | ")
+		b.WriteString(markdownEscapeTableCell(record.Names))
+		b.WriteString(" | ")
+		b.WriteString(markdownEscapeTableCell(record.Description))
+		b.WriteString(" | ")
+		b.WriteString(markdownEscapeTableCell(record.Points))
+		b.WriteString(" |\n")
+	}
+	return b.String()
 }

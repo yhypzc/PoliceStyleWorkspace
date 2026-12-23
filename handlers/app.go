@@ -27,10 +27,13 @@ type App struct {
 
 	appealStoreOnce sync.Once
 	appealStoreInst *appealStore
+
+	exportJobs     *appealExportJobStore
+	exportJobsOnce sync.Once
 }
 
 func NewApp(db *sql.DB, sessions *middleware.SessionStore, logPath string, configDir ...string) *App {
-	app := &App{DB: db, Sessions: sessions, LogPath: logPath, loginGuard: newLoginGuard()}
+	app := &App{DB: db, Sessions: sessions, LogPath: logPath, loginGuard: newLoginGuard(), exportJobs: newAppealExportJobStore()}
 	if len(configDir) > 0 {
 		app.ConfigDir = configDir[0]
 	}
@@ -105,10 +108,10 @@ func (a *App) ChangePassword(w http.ResponseWriter, r *http.Request) {
 func (a *App) CheckAuth(w http.ResponseWriter, r *http.Request) {
 	session, _ := a.Sessions.Get(r)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                   true,
-		"authenticated":        true,
-		"username":             session.Username,
-		"idle_timeout_seconds": int(a.Sessions.TTL().Seconds()),
+		"ok":                     true,
+		"authenticated":          true,
+		"username":               session.Username,
+		"idle_timeout_seconds":   int(a.Sessions.TTL().Seconds()),
 		"idle_remaining_seconds": int(a.Sessions.Remaining(r).Seconds()),
 	})
 }

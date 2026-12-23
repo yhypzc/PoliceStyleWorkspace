@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"crypto/rand"
 	"database/sql"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -61,6 +63,8 @@ type appealZipItem struct {
 	ZipName       string
 	DocData       []byte
 	EvidenceFiles []appealZipFile
+	// SkippedImages 是 Word 打不开、没能嵌进文档的照片（证据目录里仍然有）
+	SkippedImages []string
 }
 
 type appealZipFile struct {
@@ -311,7 +315,8 @@ func safeAppealPhotoName(name string) bool {
 		return false
 	}
 	ext := strings.ToLower(filepath.Ext(name))
-	return ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp"
+	return ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp" ||
+		ext == ".heic" || ext == ".heif"
 }
 
 // isLowerHex reports whether s is a non-empty run of lowercase hex digits,
@@ -346,7 +351,7 @@ func safeDeleteAppealPhotoName(raw string) string {
 	}
 	ext := strings.ToLower(filepath.Ext(name))
 	switch ext {
-	case ".jpg", ".jpeg", ".png", ".webp":
+	case ".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif":
 	default:
 		return ""
 	}
@@ -527,7 +532,45 @@ func (a *App) AppealPhoto(w http.ResponseWriter, r *http.Request) {
 	}
 	// 文件名带随机串、内容不会变，但仍用 no-store：删除/重传后不至于看到缓存旧图。
 	w.Header().Set("Cache-Control", "no-store")
+	// Go 的 mime 表里没有 HEIC，显式给出类型，Safari 之类的浏览器才能直接显示
+	if strings.EqualFold(filepath.Ext(name), ".heic") || strings.EqualFold(filepath.Ext(name), ".heif") {
+		w.Header().Set("Content-Type", "image/heic")
+	}
+	// download=1 时按附件下载，文件名由前端给一个可读的 name（会做白名单清洗），
+	// 扩展名始终取实际文件的后缀，避免被改名成别的东西。
+	if r.URL.Query().Get("download") == "1" {
+		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(appealDownloadFileName(r.URL.Query().Get("name"), name)))
+	}
 	http.ServeFile(w, r, path)
+}
+
+// appealDownloadFileName 生成下载时的文件名：保留中文、字母数字和 _-，其余字符丢弃，
+// 扩展名沿用实际文件；清洗后为空时退回原始文件名。
+func appealDownloadFileName(raw, storedName string) string {
+	base := strings.TrimSpace(raw)
+	if ext := filepath.Ext(base); ext != "" && strings.EqualFold(ext, filepath.Ext(storedName)) {
+		base = strings.TrimSuffix(base, ext)
+	}
+	var builder strings.Builder
+	for _, ch := range base {
+		switch {
+		case ch >= '0' && ch <= '9', ch >= 'a' && ch <= 'z', ch >= 'A' && ch <= 'Z':
+			builder.WriteRune(ch)
+		case ch == '-' || ch == '_', ch >= 0x4e00 && ch <= 0x9fff:
+			builder.WriteRune(ch)
+		case ch == ' ' || ch == '/' || ch == '\\' || ch == ':' || ch == '*':
+			builder.WriteRune('-')
+		}
+	}
+	cleaned := strings.Trim(builder.String(), "-_")
+	if cleaned == "" {
+		return storedName
+	}
+	runes := []rune(cleaned)
+	if len(runes) > 60 {
+		cleaned = string(runes[:60])
+	}
+	return cleaned + filepath.Ext(storedName)
 }
 
 func (a *App) UploadAppealPhoto(w http.ResponseWriter, r *http.Request) {
@@ -560,6 +603,7 @@ func (a *App) UploadAppealPhoto(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+
 
 	name := fmt.Sprintf("%s_%s%s", nowHexStr(), randHex(6), ext)
 	dir, path, err := safeAppealPhotoPath(a.ConfigDir, key, name)
@@ -710,7 +754,7 @@ func (a *App) ExportAppealZip(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "缺少记录 ID")
 		return
 	}
-	item, _, err := a.buildAppealZipItem(recordID, store, false)
+	item, _, err := a.buildAppealZipItem(recordID, store, false, nil)
 	if err != nil {
 		writeAppealBuildError(w, err)
 		return
@@ -730,6 +774,7 @@ func (a *App) ExportAppealZip(w http.ResponseWriter, r *http.Request) {
 	zw.Close()
 
 	w.Header().Set("Content-Type", "application/zip")
+	setSkippedImagesHeader(w, item.SkippedImages)
 	w.Header().Set("Content-Disposition", "attachment; filename=appeal.zip; filename*=UTF-8''"+url.PathEscape(zipName))
 	w.Write(zipBuf.Bytes())
 }
@@ -753,7 +798,7 @@ func (a *App) BatchExportAppealZip(w http.ResponseWriter, r *http.Request) {
 	// 失败明细写进压缩包里的「导出失败记录.txt」，并在响应头里给出条数。
 	var skipped []string
 	for _, id := range append(append([]string{}, req.Single...), req.Multi...) {
-		item, created, err := a.buildAppealZipItem(id, store, true)
+		item, created, err := a.buildAppealZipItem(id, store, true, nil)
 		if err != nil {
 			skipped = append(skipped, fmt.Sprintf("%s\t%s", id, err.Error()))
 			continue
@@ -808,11 +853,18 @@ func (a *App) BatchExportAppealZip(w http.ResponseWriter, r *http.Request) {
 	zipName := "申诉汇总.zip"
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("X-Appeal-Skipped", strconv.Itoa(len(skipped)))
+	var allSkippedImages []string
+	for _, item := range items {
+		if item != nil {
+			allSkippedImages = append(allSkippedImages, item.SkippedImages...)
+		}
+	}
+	setSkippedImagesHeader(w, allSkippedImages)
 	w.Header().Set("Content-Disposition", "attachment; filename=appeal_summary.zip; filename*=UTF-8''"+url.PathEscape(zipName))
 	w.Write(zipBuf.Bytes())
 }
 
-func (a *App) buildAppealZipItem(recordID string, store *appealStore, createMissing bool) (*appealZipItem, bool, error) {
+func (a *App) buildAppealZipItem(recordID string, store *appealStore, createMissing bool, onProgress func(int)) (*appealZipItem, bool, error) {
 	recordDate, recordContent, recordNames, recordStudentIDs, recordLabel, isSchool, err := a.appealRecordInfo(recordID)
 	if err != nil {
 		return nil, false, err
@@ -881,7 +933,7 @@ func (a *App) buildAppealZipItem(recordID string, store *appealStore, createMiss
 	if len(recordDateOnly) > 10 {
 		recordDateOnly = recordDateOnly[:10]
 	}
-	docData, err := fillAppealDoc(template, grade, class, displayNames, recordStudentIDs, dateMD, recordDateOnly, recordContent, r2.TextContent, isSchool, photoImages, appealImages)
+	docData, skippedImages, err := fillAppealDoc(template, grade, class, displayNames, recordStudentIDs, dateMD, recordDateOnly, recordContent, r2.TextContent, isSchool, photoImages, appealImages, onProgress)
 	if err != nil {
 		return nil, created, fmt.Errorf("生成申诉模板失败: %w", err)
 	}
@@ -897,9 +949,18 @@ func (a *App) buildAppealZipItem(recordID string, store *appealStore, createMiss
 		ZipName:       zipName,
 		DocData:       docData,
 		EvidenceFiles: evidence,
+		SkippedImages: skippedImages,
 	}, created, nil
 }
 
+// setSkippedImagesHeader 把「Word 没能嵌入的照片」写进响应头，前端据此提示用户：
+// 这些图片只是没进 Word，导出的「证据」目录里仍然有。
+func setSkippedImagesHeader(w http.ResponseWriter, names []string) {
+	if len(names) == 0 {
+		return
+	}
+	w.Header().Set("X-Appeal-Skipped-Images", url.QueryEscape(strings.Join(names, ",")))
+}
 func writeAppealBuildError(w http.ResponseWriter, err error) {
 	var invalid appealValidationError
 	if errors.As(err, &invalid) {
@@ -1181,7 +1242,8 @@ func (a *App) appealRecordInfo(id string) (date, content, names, studentIDs, rec
 }
 
 // detectAppealImageExt 按文件头判断真实图片格式，返回与之匹配的扩展名。
-// 只认 JPG / PNG / WEBP；扩展名不参与校验，存储时统一用这里判出来的那个。
+// 认 JPG / PNG / WEBP / HEIC；扩展名不参与校验，存储时统一用这里判出来的那个。
+// HEIC 只做格式校验，原样落盘（不转换格式）。
 func detectAppealImageExt(data []byte) (string, error) {
 	if len(data) >= 12 && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P' {
 		return ".webp", nil
@@ -1192,7 +1254,14 @@ func detectAppealImageExt(data []byte) (string, error) {
 	if len(data) >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' {
 		return ".png", nil
 	}
-	return "", fmt.Errorf("无法识别的图片格式，仅支持 JPG / PNG / WEBP")
+	// HEIC/HEIF 是 ISO BMFF 容器：第 4~8 字节固定 "ftyp"，随后 4 字节是 major brand。
+	if len(data) >= 12 && string(data[4:8]) == "ftyp" {
+		switch string(data[8:12]) {
+		case "heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs", "mif1", "msf1", "mif2":
+			return ".heic", nil
+		}
+	}
+	return "", fmt.Errorf("无法识别的图片格式，仅支持 JPG / PNG / WEBP / HEIC")
 }
 
 type wordAppealConfig struct {
@@ -1208,7 +1277,7 @@ type wordAppealConfig struct {
 	FitOnePage bool `json:"fit_one_page"`
 }
 
-func fillAppealDoc(template []byte, grade, class, names, studentIDs, date, recordDate, content, textContent string, isSchool bool, photoImages, appealImages []appealImage) ([]byte, error) {
+func fillAppealDoc(template []byte, grade, class, names, studentIDs, date, recordDate, content, textContent string, isSchool bool, photoImages, appealImages []appealImage, onProgress func(int)) ([]byte, []string, error) {
 	values := map[string]string{
 		"<grade>":            grade,
 		"<date>":             date,
@@ -1225,7 +1294,7 @@ func fillAppealDoc(template []byte, grade, class, names, studentIDs, date, recor
 		photoMarker, appealPhotoMarker = "<photo1>", "<photo2>"
 	}
 	// 只有校督模板要求整张复议表压在一页内。
-	return renderAppealDocWithWord(template, values, appealImagePaths(photoImages), appealImagePaths(appealImages), photoMarker, appealPhotoMarker, isSchool)
+	return renderAppealDocWithWord(template, values, appealImagePaths(photoImages), appealImagePaths(appealImages), photoMarker, appealPhotoMarker, isSchool, onProgress)
 }
 
 func appealImagePaths(images []appealImage) []string {
@@ -1238,10 +1307,10 @@ func appealImagePaths(images []appealImage) []string {
 	return paths
 }
 
-func renderAppealDocWithWord(template []byte, values map[string]string, photoPaths, appealPhotoPaths []string, photoMarker, appealPhotoMarker string, fitOnePage bool) ([]byte, error) {
+func renderAppealDocWithWord(template []byte, values map[string]string, photoPaths, appealPhotoPaths []string, photoMarker, appealPhotoMarker string, fitOnePage bool, onProgress func(int)) ([]byte, []string, error) {
 	tempDir, err := os.MkdirTemp("", "appeal_doc_*")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer os.RemoveAll(tempDir)
 
@@ -1250,7 +1319,7 @@ func renderAppealDocWithWord(template []byte, values map[string]string, photoPat
 	configPath := filepath.Join(tempDir, "config.json")
 	scriptPath := filepath.Join(tempDir, "render.ps1")
 	if err := os.WriteFile(docPath, template, 0644); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	config := wordAppealConfig{
 		DocPath:           docPath,
@@ -1264,20 +1333,20 @@ func renderAppealDocWithWord(template []byte, values map[string]string, photoPat
 	}
 	configData, err := json.Marshal(config)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := os.WriteFile(configPath, configData, 0644); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := os.WriteFile(scriptPath, []byte(wordRenderScript), 0644); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	powerShell, err := exec.LookPath("powershell.exe")
 	if err != nil {
 		powerShell, err = exec.LookPath("pwsh.exe")
 		if err != nil {
-			return nil, fmt.Errorf("未找到 PowerShell，无法调用 Word 插入图片")
+			return nil, nil, fmt.Errorf("未找到 PowerShell，无法调用 Word 插入图片")
 		}
 	}
 	cmd := exec.Command(powerShell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", scriptPath, configPath)
@@ -1285,15 +1354,66 @@ func renderAppealDocWithWord(template []byte, values map[string]string, photoPat
 		HideWindow:    true,
 		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
 	}
-	output, err := cmd.CombinedOutput()
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		msg := strings.TrimSpace(string(output))
+		return nil, nil, err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return nil, nil, err
+	}
+	var lines []string
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		// 进度行只用于刷新进度条，不计入错误信息
+		if strings.HasPrefix(line, "PROGRESS:") {
+			if onProgress != nil {
+				if percent, convErr := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "PROGRESS:"))); convErr == nil {
+					onProgress(percent)
+				}
+			}
+			continue
+		}
+		lines = append(lines, line)
+	}
+	if err := cmd.Wait(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = strings.TrimSpace(strings.Join(lines, "\n"))
+		}
 		if msg == "" {
 			msg = err.Error()
 		}
-		return nil, fmt.Errorf("Word 插入图片失败: %s", msg)
+		return nil, nil, fmt.Errorf("Word 插入图片失败: %s", msg)
 	}
-	return os.ReadFile(outputPath)
+	output := []byte(strings.Join(lines, "\n"))
+	// Word 打不开的图片（例如没装 HEIF 扩展时的 HEIC）脚本会跳过并在这里报名字，
+	// 这些文件仍会在导出的「证据」目录里，只是没嵌进 Word。
+	var skippedImages []string
+	for _, line := range strings.Split(string(output), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "SKIPPED_IMAGES:") {
+			for _, name := range strings.Split(strings.TrimPrefix(line, "SKIPPED_IMAGES:"), ",") {
+				if name = strings.TrimSpace(name); name != "" {
+					skippedImages = append(skippedImages, name)
+				}
+			}
+		}
+	}
+	if len(skippedImages) > 0 {
+		log.Printf("[申诉导出] 以下图片无法插入 Word，已跳过（证据包中仍包含）：%s", strings.Join(skippedImages, "、"))
+	}
+	docData, readErr := os.ReadFile(outputPath)
+	if readErr != nil {
+		return nil, nil, readErr
+	}
+	return docData, skippedImages, nil
 }
 
 const wordRenderScript = `
@@ -1301,11 +1421,20 @@ $ErrorActionPreference = 'Stop'
 $cfg = Get-Content -LiteralPath $args[0] -Raw -Encoding UTF8 | ConvertFrom-Json
 $word = $null
 $doc = $null
+# Progress lines go to stdout as "PROGRESS: <0..100>" so the Go side can show a
+# progress bar while Word works. Keep this script ASCII-only.
+function Write-Progress-Line([int]$percent) {
+  [Console]::Out.WriteLine("PROGRESS: " + $percent)
+  [Console]::Out.Flush()
+}
+$script:insertedCount = 0
+$script:totalImages = @($cfg.photo_paths).Count + @($cfg.appeal_photo_paths).Count
 try {
   $word = New-Object -ComObject Word.Application
   $word.Visible = $false
   $word.DisplayAlerts = 0
   $doc = $word.Documents.Open($cfg.doc_path, $false, $false)
+  Write-Progress-Line 10
 
   function Replace-DocText($doc, [string]$findText, [string]$replaceText) {
     # Text-only replacement: assigning Range.Text keeps the character font
@@ -1370,7 +1499,20 @@ try {
       if (-not [System.IO.File]::Exists($path)) {
         continue
       }
-      $shape = $doc.InlineShapes.AddPicture($path, $false, $true, $insert)
+      # Word cannot decode some formats (e.g. HEIC without the HEIF codec).
+      # A failed insert must not abort the whole export: skip the picture,
+      # remember its name, and keep going. The evidence zip still carries it.
+      $shape = $null
+      try {
+        $shape = $doc.InlineShapes.AddPicture($path, $false, $true, $insert)
+      } catch {
+        $script:skipped += ,([System.IO.Path]::GetFileName($path))
+        continue
+      }
+      if ($shape -eq $null) {
+        $script:skipped += ,([System.IO.Path]::GetFileName($path))
+        continue
+      }
       # Scale proportionally once the natural width exceeds 90% of the table
       # width (Word snaps Width to 0.5pt, so subtract another 0.5pt to stay
       # strictly under the cap); narrower pictures keep their natural size.
@@ -1388,6 +1530,11 @@ try {
       $insert.SetRange($insert.End, $insert.End)
       # Remember the post-cap size so Fit-OnePage can scale from a fixed basis.
       $script:inserted += ,@{ Shape = $shape; Width = $shape.Width; Height = $shape.Height }
+      $script:insertedCount = $script:insertedCount + 1
+      if ($script:totalImages -gt 0) {
+        $pct = 20 + [int](70 * $script:insertedCount / $script:totalImages)
+        Write-Progress-Line $pct
+      }
     }
   }
 
@@ -1430,17 +1577,24 @@ try {
   }
 
   $script:inserted = @()
+  $script:skipped = @()
 
   foreach ($prop in $cfg.values.PSObject.Properties) {
     Replace-DocText $doc $prop.Name ([string]$prop.Value)
   }
+  Write-Progress-Line 20
   Insert-DocImages $doc $cfg.photo_marker $cfg.photo_paths
   Insert-DocImages $doc $cfg.appeal_photo_marker $cfg.appeal_photo_paths
   if ($cfg.fit_one_page) {
     Fit-OnePage $doc
   }
 
+  Write-Progress-Line 95
   $doc.SaveAs2($cfg.output_path, 0)
+  Write-Progress-Line 100
+  if ($script:skipped.Count -gt 0) {
+    [Console]::Error.WriteLine("SKIPPED_IMAGES: " + ($script:skipped -join ", "))
+  }
   $doc.Close($false)
   $doc = $null
   $word.Quit()
